@@ -75207,12 +75207,12 @@ impl Network {
             } else {
                 for slot in 0..self.connections.len() {
                     if let c = self.connections[slot] {
-                        if not in_world(c) or c.player.dim != d or c.player.entity_id == me {
-                            continue
-                        }
                         let cscale = f64(c.player.scale.max(1.0f32))
                         let chalf = 0.3001 * cscale
                         if c.player.x + chalf <= b.min_x or c.player.x - chalf >= b.max_x or c.player.z + chalf <= b.min_z or c.player.z - chalf >= b.max_z or c.player.y + 1.8001 * cscale <= b.min_y or c.player.y >= b.max_y {
+                            continue
+                        }
+                        if not in_world(c) or c.player.dim != d or c.player.entity_id == me {
                             continue
                         }
                         let cb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
