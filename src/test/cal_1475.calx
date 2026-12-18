@@ -47,7 +47,7 @@ import world.living.{LivingFacts, Shown, Warding}
 import world.loot.{LootParams}
 import world.mob.{CREAKING, IRON_GOLEM, OMINOUS_LAYERS, PILLAGER, WARDEN, Making, Mob, MobLight, ominous_banner}
 import world.movement.{MovementStates}
-import world.natural.{MobMaker, MobSettings, Mobs, Natural, SpawnChunk, SpawnLevel, SpawnPlace, SpawnRead, SpawnState, Spawner, StartAt, StructureSpawns, spawn_creaking, spawn_for_chunk, spawn_position_ok, summon_golem, summon_warden}
+import world.natural.{MobMaker, MobSettings, Mobs, Natural, SpawnChunk, SpawnLevel, SpawnPlace, SpawnPlayerIndex, SpawnRead, SpawnState, Spawner, StartAt, StructureSpawns, spawn_creaking, spawn_for_chunk, spawn_position_ok, summon_golem, summon_warden}
 import world.navigation.{NavLevel, SentBlock}
 import world.pistons.{moving_pieces}
 import world.pos.{BlockPos}
@@ -490,6 +490,7 @@ fn trader_llama_live_leash_holder_blocks_mount(v: Vanilla, rsa: RsaKey) {
 // Mock `SpawnLevel` + `CollisionBlocks` for direct dynamic-shape unit testing in `world.natural`.
 struct DynamicSpawnMock {
     states: Map<(i32, i32, i32), u32> = Map<(i32, i32, i32), u32>()
+    cached_conductor: bool? = none
     lid_open: Map<(i32, i32, i32), bool> = Map<(i32, i32, i32), bool>()
     lid_prog: Map<(i32, i32, i32), f32> = Map<(i32, i32, i32), f32>()
     mov_whole: Map<(i32, i32, i32), bool> = Map<(i32, i32, i32), bool>()
@@ -502,7 +503,12 @@ impl SpawnLevel for DynamicSpawnMock {
         return self.states.get((x, y, z)) ?? self.air
     }
     fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
+        assert(self.cached_conductor == none, "a cached pack origin was read from the palette")
         return self.states.get((x, y, z)) ?? self.air
+    }
+    fn known_spawn_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        _ = (x, y, z)
+        return self.cached_conductor
     }
     fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
         _ = (kind, x, z)
@@ -582,8 +588,29 @@ fn natural_spawn_continuation(v: Vanilla) {
         by_biome: [MobSettings { lists: [some(list), none, none, none, none, none, none, none] }],
         attributes: Shared([Tag.End]), reduced_water: [false], surface_slimes: [false], structures: structures,
     }
-    var level = DynamicSpawnMock { air: f.ids.air_state }
-    var serial = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: PILLAGER, structure_context: true }
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let maker = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: PILLAGER, structure_context: true }
+    for blocked in [false, true] {
+        var level = DynamicSpawnMock { air: if blocked { stone } else { f.ids.air_state } }
+        let plain = spawn_trace(n, mobs, place, level, maker, blocked)
+        level.cached_conductor = some(blocked)
+        let cached = spawn_trace(n, mobs, place, level, maker, blocked)
+        assert(cached == plain, "cached conductor changed mobs, IDs, random stream or structure reads")
+    }
+    var crowd = place.copy()
+    for x in 65..73 {
+        crowd.players.push(SpawnerPlayer { spectator: false, x: f64(x), y: 0.0, z: 8.0 })
+    }
+    let air = DynamicSpawnMock { air: f.ids.air_state }
+    let linear = spawn_trace(n, mobs, crowd, air, maker, false)
+    crowd.player_index = some(SpawnPlayerIndex.build(crowd.players))
+    assert(spawn_trace(n, mobs, crowd, air, maker, false) == linear, "indexed player bounds changed the spawn trace")
+    println("ok natural_spawn_continuation")
+}
+
+fn spawn_trace(n: Natural, mobs: Mobs, place: SpawnPlace, world: DynamicSpawnMock, maker: SpawnMockMaker, blocked: bool) -> (List<(i32, i32, i32)>, i32, i64, List<SpawnRead>) {
+    var level = world.copy()
+    var serial = maker.copy()
     var coordinator = level.copy()
     var resumed = serial.copy()
     var sr = LegacyRandom.new(777)
@@ -595,7 +622,9 @@ fn natural_spawn_continuation(v: Vanilla) {
     var turn = SpawnChunk { x: 0, z: 0, start: start, end: end, mask: rs.local_eligible_mask_for_span(start, end), gen: rs.local_cap_gen() }
     var overrides = 0
     var contexts = 0
+    var reads = List<SpawnRead>()
     while let ask = turn.advance(n, mobs, place, mut level, mut resumed, mut rs, [MONSTER], mut rr)! {
+        reads.push(ask)
         match ask {
             SpawnRead.Overrides(_, _, _, _, _) => overrides += 1,
             SpawnRead.Context(_, _, _) => contexts += 1,
@@ -604,11 +633,16 @@ fn natural_spawn_continuation(v: Vanilla) {
         let result = ask.resolve(mobs, mut coordinator)
         turn.resume(result)
     }
-    assert(contexts > 0 and overrides > contexts, "expected both override and post-creation structure reads")
+    if blocked {
+        assert(reads.is_empty() and serial.next_id == maker.next_id, "a solid pack origin started a spawn attempt")
+    } else {
+        assert(contexts > 0 and overrides > contexts, "expected both override and post-creation structure reads")
+    }
     assert(usize.wrap(contexts) == resumed.added.len(), "each successful mob must request its context once")
     assert(resumed.added == serial.added and resumed.next_id == serial.next_id, "resuming changed the spawned mobs or consumed IDs")
-    assert(rr.next_long() == sr.next_long(), "resuming changed the random stream")
-    println("ok natural_spawn_continuation")
+    let next = sr.next_long()
+    assert(rr.next_long() == next, "resuming changed the random stream")
+    return (serial.added, serial.next_id, next, reads)
 }
 
 // Fix 6 (`worldgen-spawning` #1-#2 & `villagers` #4-#5): Live dynamic shapes in `Natural`.

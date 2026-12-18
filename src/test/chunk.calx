@@ -5,6 +5,7 @@
 module test.chunk
 
 import registry.builtin.{builtin_entries}
+import server.level.{Level}
 import server.play.{World}
 import std.hash.{sha256}
 import std.palette.{PalettedContainer}
@@ -12,6 +13,8 @@ import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR, BLOCK_ENTITY, CAN_OCCLUDE, COLLISION_TOP_FULL, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, PROPAGATES_SKYLIGHT_DOWN, RANDOMLY_TICKING, SOLID_RENDER}
 import world.blocks.{STATE_COUNT, default_offsets, first_states}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.flat.{FlatChunk}
+import world.pos.{ChunkPos}
 import world.state_shapes.{StateRow}
 
 fn block_id(name: str) -> usize {
@@ -247,6 +250,9 @@ fn biomes_per_block() {
     check(i64(c.biome_at(1, 0, 1)), 7, "biome at (1, 0, 1)")
     check(i64(c.biome_at(2, 0, 1)), 19, "biome at (2, 0, 1)")
     check(i64(c.biome_at(0, 0, 1)), 0, "untouched neighbour biome")
+    c.share()
+    let biome_snapshot = c.without_packed()
+    check(i64(biome_snapshot.biome_at(-15, 0, 17)), 7, "biome of a shared section, wrapped x and z")
     // Filter replaces only matching blocks.
     var filter: List<bool> = [false; 64]
     filter[7] = true
@@ -254,6 +260,7 @@ fn biomes_per_block() {
     check(i64(filtered), 1, "filtered biome fill count")
     check(i64(c.biome_at(1, 0, 1)), 42, "filtered block replaced")
     check(i64(c.biome_at(2, 0, 1)), 19, "non-matching block kept")
+    check(i64(biome_snapshot.biome_at(1, 0, 1)), 7, "editing a shared biome changed the earlier snapshot")
 }
 
 fn appended_block_in_loaded_section() {
@@ -268,9 +275,231 @@ fn appended_block_in_loaded_section() {
     assert(chunk.section_block(0, 0, 0, 0) == stone)
     assert(chunk.section_block(0, 1, 0, 0) == added)
     assert(chunk.section_blocks(1).pack() == untouched)
+
+    var custom = Section.new(next, 0)
+    _ = custom.set_block(next, 0, 0, 0, added)
+    let mismatched = Chunk.of_with_empty(0, [some(custom)], [0u32], old)
+    assert(mismatched.known_conductor(0, 0, 0) == none)
+    assert(not mismatched.contained_collisions(0, 15))
+    assert(mismatched.block(0, 0, 0) == added)
+
+    // An unused palette slot can outlive a registry change. A block
+    // lookup doesn't touch that slot and neither should a section index.
+    for size in [2, 18] {
+        var states = PalettedContainer.new(AIR_STATE, next.block_strategy())
+        for i in 0..size {
+            states.set(i & 15, 1, i >> 4, u32.wrap(i + 1))
+        }
+        states.set(0, 0, 0, added)
+        states.set(0, 0, 0, stone)
+        let section = Section.from(old, states, BiomeContainer.new(0, 1))
+        let loaded = Chunk.of_with_empty(0, [some(section)], [0u32], old)
+        assert(loaded.block(0, 0, 0) == stone)
+        assert(loaded.known_conductor(0, 0, 0) == some(true))
+    }
+}
+
+// Fill one section with a frequent nonzero palette entry. A same-flags
+// change still has to invalidate its row, even after a chunk is shared.
+fn uniform_rows() {
+    let table = BlockStates.new([], [], 1)
+    let stone = default_state("stone")
+    let dirt = default_state("dirt")
+    for kinds in [2, 7, 14, 33] {
+        var states = PalettedContainer.new(AIR_STATE, table.block_strategy())
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let i = (y << 8) | (z << 4) | x
+                    let block = if i < kinds - 1 { u32.wrap(3 + i) } else { stone }
+                    _ = states.get_and_set(x, y, z, block)
+                }
+            }
+        }
+        let sec = Section.from(table, states.copy(), BiomeContainer.new(0, 1))
+        var c = Chunk.of(-64, [sec])
+        c.share()
+        let old = c.copy()
+        for y in 0..16 {
+            let z = 15 - y
+            assert(c.set_block(table, y, y - 64, z, dirt) == some(stone))
+            _ = states.get_and_set(y, y, z, dirt)
+            assert(old.block(y, y - 64, z) == stone)
+        }
+        for i in 0..4096 {
+            assert(c.block(i & 15, (i >> 8) - 64, (i >> 4) & 15) == states.get_at(usize.wrap(i)))
+        }
+        assert(c.section_blocks(0).pack() == states.pack())
+    }
+}
+
+fn spawn_conductors() {
+    let table = BlockStates.new([], [], 1)
+    let stone = default_state("stone")
+    let box = default_state("shulker_box")
+    var sec = Section.new(table, 0)
+    for i in 0..4096 {
+        if i % 5 < 2 { _ = sec.set_block(table, i & 15, i >> 8, (i >> 4) & 15, stone) }
+    }
+    var lid = sec.copy()
+    _ = lid.set_block(table, 4, 1, 8, box)
+    var many = sec.copy()
+    for x in 0..14 { _ = many.set_block(table, x, 1, 2, u32.wrap(x + 3)) }
+    var c = Chunk.of_with_empty(-64, [some(sec.copy()), some(sec), some(lid), some(many)], [0u32, 0u32, 0u32, 0u32], table)
+    for i in 0..8192 {
+        let x = i & 15
+        let y = (i >> 8) - 64
+        let z = (i >> 4) & 15
+        assert(c.known_conductor(x, y, z) == some(c.block(x, y, z) == stone))
+    }
+    assert(c.known_conductor(4, -31, 8) == none)
+    assert(c.known_conductor(0, -65, 0) == none and c.known_conductor(0, 0, 0) == none)
+    for i in 0..4096 {
+        let x = i & 15
+        let y = (i >> 8) - 16
+        let z = (i >> 4) & 15
+        assert(c.known_conductor(x, y, z) == table.static_conductor(c.block(x, y, z)))
+    }
+    c.share()
+    let saved = c.without_packed()
+    let dirt = default_state("dirt")
+    assert(c.set_block(table, 1, -64, 0, dirt) == some(stone))
+    assert(c.known_conductor(1, -64, 0) == some(true))
+    var dynamic = c.without_packed()
+    assert(dynamic.set_block(table, 1, -64, 0, box) == some(dirt))
+    assert(dynamic.known_conductor(1, -64, 0) == none)
+    assert(c.set_block(table, 0, -64, 0, AIR_STATE) == some(stone))
+    assert(c.known_conductor(0, -64, 0) == none and saved.known_conductor(0, -64, 0) == some(true))
+    assert(c.known_conductor(0, -48, 0) == some(true))
+    assert(c.known_conductor(1, -64, 3) == none)
+    assert(c.known_conductor(0, -64, 4) == saved.known_conductor(0, -64, 4))
+    assert(c.known_conductor(0, -63, 0) == saved.known_conductor(0, -63, 0))
+    var later = c.without_packed()
+    _ = later.set_block(table, 15, -49, 15, box)
+    assert(later.known_conductor(15, -49, 15) == none)
+    assert(later.known_conductor(0, -64, 0) == none and c.known_conductor(15, -49, 15) != none)
+    c.recount(table)
+    assert(c.known_conductor(0, -48, 0) == none)
+
+    var full = Section.new(table, 0)
+    for i in 0..4096 {
+        _ = full.set_block(table, i & 15, i >> 8, (i >> 4) & 15, stone)
+    }
+    var all = Chunk.of_with_empty(0, [some(full)], [0u32], table)
+    assert(all.known_conductor(1, 0, 0) == some(true))
+    assert(all.set_block(table, 1, 0, 0, dirt) == some(stone))
+    let solid_copy = all.without_packed()
+    assert(all.set_block(table, 1, 0, 0, box) == some(dirt))
+    assert(all.known_conductor(1, 0, 0) == none and solid_copy.known_conductor(1, 0, 0) == some(true))
+    assert(all.known_conductor(15, 0, 3) == none and all.known_conductor(0, 0, 4) == some(true))
+    all.recount(table)
+    assert(all.known_conductor(0, 0, 4) == none)
+}
+
+fn collision_sections() {
+    let table = BlockStates.new([], [], 1)
+    let stone = default_state("stone")
+    let fence = default_state("oak_fence")
+    let box = default_state("shulker_box")
+    var floor = Section.new(table, 0)
+    _ = floor.set_block(table, 5, 15, 5, stone)
+    var wall = floor.copy()
+    _ = wall.set_block(table, 15, 15, 15, fence)
+    var lid = floor.copy()
+    _ = lid.set_block(table, 0, 0, 0, box)
+    var c = Chunk.of_with_empty(-16, [some(floor), none, some(wall), some(lid)], [0u32, 0u32, 0u32, 0u32], table)
+    assert(c.contained_collisions(-16, 15))
+    assert(not c.contained_collisions(-17, 0) and not c.contained_collisions(15, 16))
+    assert(not c.contained_collisions(32, 32) and not c.contained_collisions(48, 48))
+    c.share()
+    let saved = c.without_packed()
+    _ = c.set_block(table, 0, 1, 0, stone)
+    assert(c.contained_collisions(-1, 1))
+    _ = c.set_block(table, 0, 1, 0, fence)
+    assert(not c.contained_collisions(-1, 1) and saved.contained_collisions(-1, 1))
+    let extra = table.len()
+    let extended = table.with_states([extra], [table.flags(stone)], [true], [StateRow { template: stone, collision: none, outline: none }])
+    _ = c.set_block(extended, 1, -1, 1, extra)
+    assert(not c.contained_collisions(-1, -1))
+    var recounted = saved.copy()
+    recounted.recount(table)
+    assert(not recounted.contained_collisions(-16, 15))
+    for n in [64, 65] {
+        var sections = List<Section?>()
+        for _ in 0..n { sections.push(none) }
+        var tall = Chunk.of_with_empty(0, sections, [0u32; usize.wrap(n)], table)
+        assert(tall.contained_collisions(0, 1023) == (n == 64))
+        assert(not tall.contained_collisions(1023, 1024))
+        if n == 64 {
+            let empty = tall.without_packed()
+            _ = tall.set_block(table, 15, 1023, 15, fence)
+            assert(not tall.contained_collisions(1008, 1023))
+            assert(tall.contained_collisions(0, 1007))
+            assert(empty.contained_collisions(0, 1023))
+        }
+    }
+}
+
+// A failed sweep probe mustn't warm a missing slot, and a hit mustn't
+// move it ahead of an older one. A fifth peek evicts the first of four.
+fn sweep_reads() {
+    var level = Level.new(3, 3)
+    level.set_bounds(-16, 32, 0)
+    level.ground(FlatChunk.of(Chunk.of_with_empty(-16, [none, none], [0u32, 0u32], BlockStates.new([], [], 1))))
+    let first = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(first)
+    level.clear_reads()
+    let waiting = level.reads_waiting()
+    for pos in [first, ChunkPos { x: 1, z: 0 }, ChunkPos { x: 0, z: 1 }] {
+        assert(level.peek_chunk(pos))
+    }
+    assert(not level.swept_interior(14, -1, 14, 17, 1, 17))
+    assert(not level.swept_interior(14, -1, 14, 17, 1, 17))
+    assert(level.peek_chunk(ChunkPos { x: 1, z: 1 }))
+    assert(level.swept_interior(14, -1, 14, 17, 1, 17))
+    level.cache_chunk_for_reads(first.pack())
+    assert(level.swept_interior(14, -1, 14, 17, 1, 17))
+    assert(not level.swept_interior(14, -17, 14, 17, 1, 17))
+    assert(level.swept_interior(2, -1, 2, 5, 1, 5))
+    assert(level.peek_chunk(ChunkPos { x: -1, z: 0 }))
+    assert(not level.swept_interior(2, -1, 2, 5, 1, 5))
+    assert(level.swept_interior(18, -1, 2, 21, 1, 5))
+    assert(level.reads_waiting() == waiting)
+}
+
+fn shared_surface() {
+    let table = BlockStates.new([], [], 1)
+    let stone = default_state("stone")
+    for n in [1, 24, 254] {
+        var c = Chunk.new(table, -64, n, 0)
+        for x in 0..16 {
+            for z in 0..16 {
+                let y = -64 + (x * 37 + z * 93) % (n * 16)
+                _ = c.set_block(table, x, y, z, stone)
+            }
+        }
+        let values = c.heights(WORLD_SURFACE)
+        let words = c.heightmap_longs(WORLD_SURFACE)
+        c.share()
+        let snapshot = c.without_packed()
+        assert(c.heights(WORLD_SURFACE) == values and c.heightmap_longs(WORLD_SURFACE) == words)
+        assert(c.bytes_apart_from(snapshot) == 0u64)
+        _ = c.set_block(table, 0, -64, 0, AIR_STATE)
+        assert(c.height(WORLD_SURFACE, 0, 0) == -64 and snapshot.height(WORLD_SURFACE, 0, 0) == -63)
+        c.share()
+        assert(snapshot.bytes_apart_from(c) == 512u64 + 48u64 * u64(words.len()))
+        assert(c.set_heightmap(WORLD_SURFACE, words) == none)
+        c.share()
+        assert(c.heights(WORLD_SURFACE) == values)
+    }
 }
 
 pub fn main() {
+    collision_sections()
+    sweep_reads()
+    shared_surface()
+    spawn_conductors()
+    uniform_rows()
     flags()
     flat()
     setting()

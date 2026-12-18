@@ -6,6 +6,7 @@ module test.cal_1866
 // single-barrier and migrate negative controls, and eager-reference vs 1-worker vs 4-worker
 // byte-identical packet and entity output.
 
+import chat.component.{Component}
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
 import resources.identifier.{Identifier}
@@ -22,8 +23,9 @@ import world.body.{BodyFacts, EntitySound}
 import world.brain.{GlobalPos, MEMORY_GOLEM_DETECTED_RECENTLY, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_ITEM_PICKUP_COOLDOWN_TICKS, MEMORY_JOB_SITE, MEMORY_LAST_SLEPT, MEMORY_LIKED_NOTEBLOCK_POSITION, MEMORY_LIKED_PLAYER, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_POTENTIAL_JOB_SITE, MEMORY_VIBRATION_COOLDOWN, Memo}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks, ReadStamp}
+import world.combat.{CombatEntry, CombatTracker}
 import world.entities.{Entities, EntityTicking, parse_check_entities}
-import world.entity_data.{INT, Value}
+import world.entity_data.{BOOLEAN, BYTE, EntityData, FLOAT, INT, Value}
 import world.experience_orb.{Follower}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.living.{LivingFacts, Warding}
@@ -52,6 +54,52 @@ fn check_env_parsing() {
     check(parse_check_entities(some(String("yes"))), String("yes CALCITE_CHECK_ENTITIES should be on"))
 }
 
+fn check_scalar_reads() {
+    var data = EntityData()
+    check(data.byte(0) == 0i8 and data.number(15) == 0 and not data.flag(32), String("absent scalar"))
+    data.define(BYTE, Value.Byte(-1i8))
+    data.define(INT, Value.Number(0))
+    data.define(BOOLEAN, Value.Bool(true))
+    data.define(FLOAT, Value.Float(3.5f32))
+    for _ in 4..31 {
+        data.define(INT, Value.Number(0))
+    }
+    data.define(INT, Value.Number(9))
+    data.define(INT, Value.Number(17))
+    check(data.byte(0) == -1i8 and data.flag(2) and data.number(31) == 9 and data.number(32) == 17, String("defined scalar"))
+    check(data.number(0) == 0 and not data.flag(31) and data.byte(2) == 0i8, String("wrong scalar type"))
+    check(data.number(3) == 0 and data.float(3) == 3.5f32 and data.number(33) == 0, String("non-integer and missing values"))
+
+    data.redefine(1, Value.Number(-4))
+    data.redefine(2, Value.Bool(false))
+    data.shrink()
+    data.share()
+    let frozen = data.copy()
+    data.set(1, Value.Number(-4))
+    check(data.number(1) == -4 and not data.flag(2) and data.is_shared() and not data.is_dirty(), String("unchanged redefined scalar"))
+    data.set_flag(0, 255, false)
+    data.force(1, Value.Number(0))
+    data.force(2, Value.Bool(true))
+    data.set(15, Value.Number(5))
+    data.set(16, Value.Number(300))
+    data.set(31, Value.Number(0))
+    data.set(32, Value.Number(77))
+    check(data.byte(0) == 0i8 and data.number(1) == 0 and data.flag(2), String("set and forced scalars"))
+    check(data.number(15) == 5 and data.number(16) == 300 and data.number(31) == 0 and data.number(32) == 77, String("scalar ID boundaries"))
+    let wire: List<u8> = [0, 0, 0, 1, 1, 0, 2, 8, 1, 15, 1, 5, 16, 1, 172, 2, 31, 1, 0, 32, 1, 77, 255]
+    check(data.pack_dirty()! == wire and not data.is_dirty(), String("scalar dirty bytes"))
+    check(data.pack_non_default()! == wire and data.pack_dirty() == none, String("scalar pairing bytes"))
+    check(frozen.byte(0) == -1i8 and frozen.number(1) == -4 and not frozen.flag(2) and frozen.number(31) == 9, String("frozen scalars changed"))
+
+    var copy = frozen.copy()
+    copy.take_first(data, 32)
+    check(copy.byte(0) == 0i8 and copy.flag(2) and copy.number(16) == 300 and copy.number(32) == 17, String("partial scalar copy"))
+    copy.set_all(frozen)
+    copy.clear_dirty()
+    check(copy.byte(0) == -1i8 and copy.number(1) == -4 and not copy.flag(2) and copy.number(31) == 9, String("restored scalars"))
+    check(copy.equals_for_check(frozen) and copy.pack_non_default() == none, String("restored item data"))
+}
+
 struct FrozenMobs {
     live: Mob?
     frozen: Mob?
@@ -73,7 +121,35 @@ fn freeze_mob(mob: own Mob) -> (Mob, Mob) {
     return (rows.live!, rows.frozen!)
 }
 
+fn check_frozen_hurts(lf: LivingFacts, mf: MobFacts) {
+    var mob = Mob.made(lf, mf, PIG, 0u32, 41, 110i64, 1.5, 64.0, 2.5)
+    var c = CombatTracker()
+    let old = Component.literal(String("first"))
+    _ = c.record(CombatEntry { kind: 1, cause: 8, damage: 1.0f32, fall_distance: 0.0f32, cause_name: some(old.copy()) }, 10, true, true)
+    mob.living.put_combat(c)
+    let first = mob.frozen_copy()
+    let same = mob.frozen_copy()
+    var live = mob.living.take_combat() ?? panic("lost combat tracker")
+    live.entries[0].cause_name = some(Component.literal(String("second")))
+    _ = live.record(CombatEntry { kind: 2, damage: 2.0f32, fall_distance: 1.0f32 }, 20, true, false)
+    mob.living.put_combat(live)
+    let second = mob.frozen_copy()
+    mob.living.body.tick_count = 320
+    mob.living.recheck_combat()
+    check(mob.living.copy_combat()!.entries.len() == 2, String("expired hits at 300 ticks"))
+    mob.living.body.tick_count = 321
+    mob.living.recheck_combat()
+    check(mob.living.copy_combat()!.entries.is_empty(), String("kept hits past 300 ticks"))
+    check(mob.living.copy_combat()!.duration(400) == 311, String("lost combat duration on expiry"))
+    let before = first.living.copy_combat()!
+    let after = second.living.copy_combat()!
+    check(before.entries.len() == 1 and before.entries[0].cause_name == some(old), String("name changed in earlier snapshot"))
+    check(same.living.copy_combat()!.entries == before.entries, String("repeat freeze changed hits"))
+    check(after.entries.len() == 2 and after.entries[0].cause_name != before.entries[0].cause_name, String("expiry leaked into snapshot"))
+}
+
 fn check_frozen_ai_and_shared_cow(lf: LivingFacts, mf: MobFacts) {
+    check_frozen_hurts(lf, mf)
     // 1. Villager with sleep/job/hurt memories + Shared EntityData/Attributes CoW.
     var vil = Mob.made(lf, mf, VILLAGER, 0u32, 10, 100i64, 1.5, 64.0, 2.5)
     vil.game_time = 1000
@@ -116,6 +192,20 @@ fn check_frozen_ai_and_shared_cow(lf: LivingFacts, mf: MobFacts) {
     live_v.living.attributes.set_base(lf.max_health, 42.0)
     check(snap_v.living.health() == old_health, String("Shared EntityData CoW leaked write into frozen snapshot"))
     check(snap_v.living.attributes.value(lf.max_health) == old_max, String("Shared Attributes CoW leaked write into frozen snapshot"))
+
+    // Freeze the same live villager again after its brain and shared data change.
+    var changed = live_v.take_live_brain() ?? panic("first freeze lost the villager's brain")
+    changed.set(MEMORY_INTERACTION_TARGET, Memo.Entity(77))
+    live_v.put_live_brain(some(changed))
+    let before = live_v.saved()
+    let next = live_v.frozen_copy()
+    check(next.is_frozen_cut() and not live_v.is_frozen_cut(), String("second freeze changed the live row"))
+    check(next.saved() == before and live_v.saved() == before, String("second freeze changed saved data"))
+    check(snap_v.interaction_target() == some(42) and next.interaction_target() == some(77), String("frozen interaction targets crossed ticks"))
+    var later = live_v.take_live_brain() ?? panic("second freeze lost the villager's brain")
+    later.set(MEMORY_INTERACTION_TARGET, Memo.Entity(88))
+    live_v.put_live_brain(some(later))
+    check(live_v.interaction_target() == some(88) and next.interaction_target() == some(77), String("later brain write changed the snapshot"))
 
     // 2. Warden vibration_cooldown + Allay liked_player, liked_noteblock & pickup_cooldown in FrozenMobAi.
     var warden = Mob.made(lf, mf, WARDEN, 0u32, 11, 101i64, 5.5, 64.0, 5.5)
@@ -579,6 +669,39 @@ fn check_s1_preskip_side_effects(v: Vanilla, lf: LivingFacts, mf: MobFacts) {
         let c_tp = es.lend_mob(303) ?? panic("missing 303")
         check(c_tp.living.teleport_boxes.is_empty(), String("S1 pre-skip skipped clearing living.teleport_boxes"))
         es.give_back_mob(c_tp)
+        es.begin_tick()
+        es.begin_owner(0)
+        while es.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, [owner_player.copy()], mut sounds) {}
+        es.end_owner()
+        es.end_tick()
+        let cleared = es.lend_mob(301) ?? panic("missing wolf")
+        check(cleared.owner_found == none, String("stale non-player owner"))
+    }
+
+    // A player exactly 32 blocks away doesn't reset the timer. A closer one
+    // does, but the despawn roll must still advance the mob's random.
+    for spectators in [true, false] {
+        var es = Entities.new()
+        var cow = Mob.made(lf, mf, COW, 0u32, 311, 3011i64, 5.5, 64.0, 5.5)
+        cow.no_action_time = 700
+        var reference = cow.copy()
+        _ = reference.check_despawn(false, some(if spectators { 1024.0 } else { 1.0 }))
+        es.add_mob(cow)
+        var players = List<Follower>()
+        for x in [37.5, 36.5, 6.5] {
+            var p = owner_player.copy()
+            p.x = x
+            p.z = 5.5
+            p.spectator = spectators and x < 37.5
+            players.push(p)
+        }
+        es.begin_tick()
+        var sounds = List<EntitySound>()
+        while es.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, players, mut sounds) {}
+        es.end_tick()
+        var after = es.lend_mob(311) ?? panic("missing cow")
+        check(after.no_action_time == reference.no_action_time, String("idle timer at 32 blocks"))
+        check(after.living.body.random.next_long() == reference.living.body.random.next_long(), String("despawn random at 32 blocks"))
     }
 }
 
@@ -992,6 +1115,7 @@ pub fn main() {
     }
 
     check_env_parsing()
+    check_scalar_reads()
     let v = load_vanilla_data()
     let f = load_facts(v)
     let lf = LivingFacts.new(f)

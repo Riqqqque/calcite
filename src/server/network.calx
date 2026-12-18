@@ -172,7 +172,7 @@ import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, c
 import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
@@ -3078,7 +3078,7 @@ struct MobTurn {
     at: usize = 0
     list: Box<Entities> = Box(Entities())
     blocks: Box<Level>
-    players: List<Follower> = List<Follower>()
+    players: Shared<List<Follower>>? = none
     sample: (i32, i32, i32)? = none
     elapsed: u64 = 0
 }
@@ -3087,7 +3087,7 @@ impl MobTurn {
     fn run(mut self, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, items: ItemCodecs, min_y: i32) {
         let start = if self.sample != none { some(unsafe { Instant.now() }) } else { none }
         let fast = self.blocks.value.fast_lava
-        self.list.value.run_turn(lf, f, m, t, mut self.blocks.value, items, min_y, fast, self.players)
+        self.list.value.run_turn(lf, f, m, t, mut self.blocks.value, items, min_y, fast, self.players!.value)
         if let at = start {
             self.elapsed += unsafe { Instant.now() }.nanos_since(at)
         }
@@ -3096,8 +3096,38 @@ impl MobTurn {
 
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
-    terrain: Shared<MobTerrain>? = none
     wave: List<MobTurn>? = none
+    followers: List<Shared<List<Follower>>?> = []
+    stamp: (u64, u64)? = none
+}
+
+impl MobViews {
+    // Lives only between player turns. Each region sees its own players live
+    // and the others as they were at the cut. Blocks can change pushability.
+    fn prepare(mut self, stamp: (u64, u64), enabled: bool) {
+        if not enabled or self.stamp != some(stamp) {
+            self.followers.clear()
+            self.stamp = if enabled { some(stamp) } else { none }
+        }
+    }
+
+    fn cached(self, k: usize) -> Shared<List<Follower>>? {
+        if k >= self.followers.len() { return none }
+        return self.followers[k].copy()
+    }
+
+    fn remember(mut self, k: usize, players: own List<Follower>) -> Shared<List<Follower>> {
+        let shared = Shared(players)
+        // A vehicle can move without a player callback, changing melee reach.
+        if self.stamp == none or shared.value.any(|p| p.riding) {
+            return shared
+        }
+        while self.followers.len() <= k {
+            self.followers.push(none)
+        }
+        self.followers[k] = some(shared.copy())
+        return shared
+    }
 }
 
 struct WeatherTurn {
@@ -6355,6 +6385,7 @@ pub struct Network {
     tick_followers_illager: bool = false
     tick_followers_any_riding: bool = false
     tick_followers_active: bool = false
+    follower_revision: u64 = 0
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
     // from another time, by their dimensions' names (CAL-167).
@@ -18220,7 +18251,7 @@ impl Network {
                     let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
                     let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
                     let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                    if not es_ref.list.has_any_riders() and es_ref.waypoints.same_block_noop(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
+                    if not es_ref.list.players_ride() and es_ref.waypoints.same_block_noop(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
                         same_noop = true
                     }
                 }
@@ -18233,7 +18264,9 @@ impl Network {
             var can_fast = false
             var rcv_count: usize = 0
             if let es_ref = self.entities[d] {
-                if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
+                // An unrelated mob passenger doesn't change a player beacon.
+                // The fast paths reject tracked mob transmitters themselves.
+                if not es_ref.list.players_ride() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
                     can_fast = true
                     rcv_count = es_ref.waypoints.receiver_count()
                 }
@@ -18351,7 +18384,7 @@ impl Network {
                 let by = i32.saturate(con.player.y.floor())
                 let bz = i32.saturate(con.player.z.floor())
                 let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                if not es_ref.list.has_any_riders() and con.player.vehicle == none {
+                if not es_ref.list.players_ride() and con.player.vehicle == none {
                     if es_ref.waypoints.seek_noop(con.player.entity_id, bx, by, bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
                         seek_ok = true
                     } else if not has_pass and self.pairs_held != some(d) {
@@ -19496,6 +19529,9 @@ impl Network {
                 tr.section = now
                 tr.section_changed = true
                 for slot in self.level_slots(d) {
+                    if let viewer = self.connections[slot] {
+                        if self.sight_unchanged_at(tr, l.body.x, l.body.z, viewer) { continue }
+                    }
                     var con = self.connections[slot].take() else continue
                     self.living_seen(mut tr, l, mut con)
                     self.connections[slot] = some(con)
@@ -19624,6 +19660,7 @@ impl Network {
             // given each player it reaches, as `addEffect`, `effect_player`, tells them (D520); a
             // conduit's, `conduit_pulse` (CAL-465).
             if let Heard.Pulse(p) = h {
+                self.invalidate_region_followers()
                 if p.conduit >= 0 {
                     self.conduit_pulse(d, p)
                     continue
@@ -19686,6 +19723,7 @@ impl Network {
             // A beacon's pulse, given `con` first where it reaches them (D520). A conduit's
             // waits for the level's next sending, with `con` among the others (CAL-465).
             if let Heard.Pulse(p) = h {
+                self.invalidate_region_followers()
                 if p.conduit >= 0 or p.sulfur >= 0 {
                     self.levels[d].beacon_pulse(p.copy())
                     continue
@@ -20606,16 +20644,20 @@ impl Network {
             if self.live_actors != none and not taping and self.regions.entity_owners.regions_in(d).len() > 1 and not self.has_plugins() and self.levels[d].can_try_regional_weather() {
                 self.tick_regional_weather(d, ticking.copy(), speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
             } else {
+                // Block writes still notify mobs immediately. Keep their navigation tables
+                // between chunks until a flush needs the entities back on the network.
+                var navigation = self.begin_block_navigation(d)
                 for pos in ticking.value {
                     if taping {
                         self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
                     }
                     let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-                    self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+                    navigation = self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random, navigation)
                     if self.profiler.active {
                         self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
                     }
                 }
+                _ = self.end_block_navigation(d, navigation)
             }
             self.world.dims[d].block_random = block_random
             self.world.random_ticks = ticks
@@ -21515,6 +21557,22 @@ impl Network {
         self.tick_chunks(d)
     }
 
+    pub fn weather_worker_for_test(self, d: usize, x: i32, z: i32) -> bool? {
+        if d >= self.weather_plans.len() { return none }
+        let plan = self.weather_plans[d] else return none
+        let ticking = plan.ticking else return none
+        for (i, pos) in ticking.value.enumerate() {
+            if pos.x != x or pos.z != z { continue }
+            let slot = plan.dispatch[i] else return some(false)
+            return some(not plan.turns[slot].failed and plan.turns[slot].loan != none)
+        }
+        panic("expected chunk {x},{z} in weather plan")
+    }
+
+    pub fn block_navigation_clear_for_test(self, d: usize) -> bool {
+        return self.levels[d].navigation_notice == none and self.entities[d] != none and self.movement != none and self.living_facts != none
+    }
+
     pub fn random_tick_block_for_test(mut self, d: usize, pos: BlockPos) {
         let ticks = self.world.random_ticks.take()!
         self.levels[d].random_tick(ticks, pos.x, pos.y, pos.z)
@@ -21953,7 +22011,9 @@ impl Network {
                 if let slot = plan.dispatch[i] {
                     if not plan.turns[slot].failed { continue }
                 }
-                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random)
+                let held = self.begin_block_navigation(d)
+                let done = self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random, held)
+                _ = self.end_block_navigation(d, done)
             }
         }
         let audit_end = unsafe { Instant.now() }
@@ -21963,7 +22023,8 @@ impl Network {
         self.weather_plans[d] = some(plan)
     }
 
-    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
+    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom, scope: own List<NavigationNotice>) -> List<NavigationNotice> {
+        var navigation = scope
         let min_x = pos.x * 16
         let min_z = pos.z * 16
         let k = pos.pack()
@@ -21972,20 +22033,22 @@ impl Network {
                 let (x, _, z) = block_random.next_pos(min_x, 0, min_z, 15)
                 var needs_flush = false
                 if let p = precipitation {
-                    let navigation = self.begin_block_navigation(d)
                     needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
-                    _ = self.end_block_navigation(d, navigation)
                 }
                 if needs_flush or not self.levels[d].queue.is_empty() {
+                    _ = self.end_block_navigation(d, navigation)
                     self.flush_level_work(d)
+                    navigation = self.begin_block_navigation(d)
                 }
             }
         }
         var cur_sec: usize = 0
         var cur_roll = 0
         loop {
-            let navigation = self.begin_block_navigation(d)
             let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
+            if not tall_fallback and not needs_flush {
+                return navigation
+            }
             _ = self.end_block_navigation(d, navigation)
             if tall_fallback {
                 var index: usize = 0
@@ -22005,12 +22068,10 @@ impl Network {
                         self.flush_random_tick_work(d)
                     }
                 }
-                return
-            }
-            if not needs_flush {
-                return
+                return self.begin_block_navigation(d)
             }
             self.flush_random_tick_work(d)
+            navigation = self.begin_block_navigation(d)
             cur_sec = next_sec
             cur_roll = next_roll
         }
@@ -26776,6 +26837,7 @@ impl Network {
         if d >= self.entities.len() { return }
         let asked = if let es = self.entities[d] { not es.list.entity_asks.is_empty() } else { false }
         if not asked and self.levels[d].queue.is_empty() { return }
+        self.invalidate_region_followers()
         var asks = List<EntityAsk>()
         if asked {
             if let es = mut self.entities[d] { asks = es.list.take_entity_asks() }
@@ -39354,7 +39416,7 @@ impl Network {
         }
         // The players here where they are now, which a happy ghast boarded looks for above it
         // (CAL-950).
-        es.list.players_now = self.players_as_targets(d)
+        es.list.set_players_now(self.players_as_targets(d))
         if not es.list.seat_player(pid, uuid, vehicle, force) {
             self.put_entities(d, es)
             return false
@@ -39816,7 +39878,7 @@ impl Network {
     // `mob_death_message` has it, but its credit, `getKillCredit`, the player of `con`, who hurt
     // it last, where it remembers them, else what last hurt it of the level.
     fn lent_death_message(self, con: Connection, d: usize, es: LevelEntities, items: ItemCodecs, mob: Mob, lf: LivingFacts, missing: mut List<String>) -> Component? {
-        let combat = mob.living.combat.copy() else return none
+        let combat = mob.living.copy_combat() else return none
         let active = match con.profile {
             some(p) => some((con.player.entity_id, self.player_name(p), named_weapon(con.player.inventory.selected(con.player.selected), items))),
             none => none,
@@ -39976,7 +40038,7 @@ impl Network {
     // show now among the level `d`'s entities `es`, so its death message names them where they're
     // gone by then, as vanilla's damage source keeps the entities themselves (CAL-701).
     fn name_hurts(self, es: LevelEntities, d: usize, mob: mut Mob) {
-        let tracker = mob.living.combat.take() else return
+        let tracker = mob.living.take_combat() else return
         var c = tracker
         for i in 0..c.entries.len() {
             if c.entries[i].cause_name == none {
@@ -39988,7 +40050,7 @@ impl Network {
                 c.entries[i].direct_name = self.entry_name_in(es, d, c.entries[i].direct)
             }
         }
-        mob.living.combat = some(c)
+        mob.living.put_combat(c)
     }
 
     // The stack in the main hand of the entity `id`, among the level's entities `es`,
@@ -41122,7 +41184,8 @@ impl Network {
             self.observe_shooters(d, mut es)
         }
         es.list.begin_tick()
-        es.list.elsewhere = self.hurters_elsewhere(d, es.list.hurters_missing())
+        let attackers_away = es.list.prepare_targets()
+        es.list.elsewhere = self.hurters_elsewhere(d, attackers_away)
         es.list.online_players.clear()
         for slot in 0..self.connections.len() {
             let c = self.connections[slot] else continue
@@ -41379,13 +41442,26 @@ impl Network {
         if d >= self.entities.len() {
             return
         }
-        self.prepare_straw_leave(d)
         let size = if let regions = self.entities[d]!.regions { regions.value.ids.len() } else { 1usize }
+        // Skip setup between consecutive player turns if every owner would
+        // stop at this player. The last call still drains block changes.
+        if size > 1 and before != u64.MAX and self.tick_rate.runs and self.crash_test_entity == none and self.live_actors == none and self.movement != none and self.item_facts != none and self.items != none and self.living_facts != none {
+            if let es = mut self.entities[d] {
+                if not es.list.owners_have_work_before(before) {
+                    es.bump_see_mut()
+                    return
+                }
+            }
+        }
+        if size != 1 or before == u64.MAX or self.entities[d]!.list.has_work_before(before) {
+            self.prepare_straw_leave(d)
+        }
+        var views = MobViews()
         if size == 1 {
             if let es = mut self.entities[d] {
                 es.list.sole_turn = not es.list.stuck_elsewhere.is_empty() or self.regions.entity_owners.has_other_dim_regions(d)
             }
-            self.tick_owner(d, before, 0, false)
+            self.tick_owner(d, before, 0, false, mut views)
             if let es = mut self.entities[d] {
                 es.list.sole_turn = false
             }
@@ -41403,7 +41479,7 @@ impl Network {
         }
         if not dispatch {
             for k in 0..size {
-                self.run_owner(d, before, k, false)
+                self.run_owner(d, before, k, false, mut views)
             }
             return
         }
@@ -41420,7 +41496,6 @@ impl Network {
         }
         // Never run past a callback on the same queue. Commands, riders and
         // pre-tick hooks run alone; re-read the heads after each such turn.
-        var views = MobViews()
         if let actors = self.live_actors {
             actors.require_owners(self.entities[d]!.regions!.value.ids)
         }
@@ -41443,15 +41518,15 @@ impl Network {
                 }
             }
             if let k = coordinator {
-                self.run_owner(d, before, k, true)
+                self.run_owner(d, before, k, true, mut views)
             } else if ready.len() > 1 {
                 self.run_mob_turns(d, before, ready, f, mut views)
                 for k in ready {
-                    self.run_owner(d, before, k, true)
+                    self.run_owner(d, before, k, true, mut views)
                 }
             } else {
                 if not ready.is_empty() {
-                    self.run_owner(d, before, ready[0], false)
+                    self.run_owner(d, before, ready[0], false, mut views)
                 }
                 break
             }
@@ -41462,7 +41537,7 @@ impl Network {
         }
     }
 
-    fn run_owner(mut self, d: usize, before: u64, k: usize, single: bool) {
+    fn run_owner(mut self, d: usize, before: u64, k: usize, single: bool, views: mut MobViews) {
         var base = self.levels[d].lend_random()
         if let es = mut self.entities[d] {
             es.list.begin_owner(k)
@@ -41470,7 +41545,7 @@ impl Network {
                 self.levels[d].give_back_random(regions.value.lend_random(k, base))
             }
         }
-        self.tick_owner(d, before, k, single)
+        self.tick_owner(d, before, k, single, mut views)
         var used = self.levels[d].lend_random()
         base.collect_lines(mut used)
         self.levels[d].give_back_random(base)
@@ -41482,12 +41557,25 @@ impl Network {
         }
     }
 
+    fn prepare_region_followers(self, d: usize, views: mut MobViews) {
+        let enabled = self.tick_rate.runs and not self.tracing and not self.has_plugins() and not self.net_hooks.active()
+        views.prepare((self.follower_revision, self.levels[d].mob_terrain_revision()), enabled)
+    }
+
     fn run_mob_turns(mut self, d: usize, before: u64, ready: List<usize>, f: Facts, views: mut MobViews) {
         self.renavigate(d)
         self.portal_known_of.clear()
-        let now = self.level_followers(d, f)
+        self.prepare_region_followers(d, mut views)
+        var missing = self.entities[d]!.list.check_entities
+        for k in ready {
+            if k >= views.followers.len() or views.followers[k] == none {
+                missing = true
+                break
+            }
+        }
+        let now = if missing { self.level_followers(d, f) } else { List<Follower>() }
         let lf = self.living_facts.take() else panic("missing mob facts")
-        let terrain = self.levels[d].mob_terrain(views.terrain.take())
+        let terrain = self.levels[d].wave_terrain()
         let min_y = self.world.dims[d].min_y
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)
@@ -41504,7 +41592,14 @@ impl Network {
                 regions.value.mob_views += 1
             }
             var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
-            turn.players = regions.value.followers(k, now)
+            if let players = views.cached(k) {
+                if es.list.check_entities {
+                    assert(players.value == regions.value.followers(k, now))
+                }
+                turn.players = some(players)
+            } else {
+                turn.players = some(views.remember(k, regions.value.followers(k, now)))
+            }
             self.levels[d].mob_view(mut turn.blocks, terrain)
             es.list.begin_owner(k)
             let id = es.list.next_up(before)!
@@ -41513,8 +41608,8 @@ impl Network {
             if self.profiler.active {
                 turn.sample = es.list.type_and_chunk(id)
             }
-            es.list.players_now = turn.players.copy()
-            turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players)
+            es.list.set_regional_players(turn.players!)
+            turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players!.value)
             var stream = regions.value.lend_random(k, base)
             if stream.taping() {
                 stream.site = "entities:{id}"
@@ -41529,15 +41624,22 @@ impl Network {
                 turns.push(turn)
             }
         }
-        views.terrain = some(terrain)
         if let actors = mut self.live_actors {
             actors.count_turns(turns.len())
         }
         if let turn = mut global {
             turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
-        parallel for turn in mut turns {
-            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+        // A short wave can finish before the pool wakes up. Keep the same
+        // isolated turns and publication barrier even when one thread runs them.
+        if turns.len() <= 8 and self.live_actors == none {
+            for turn in mut turns {
+                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+            }
+        } else {
+            parallel for turn in mut turns {
+                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+            }
         }
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
@@ -41555,6 +41657,7 @@ impl Network {
             base.collect_lines(mut used)
             regions.value.return_random(k, used)
             es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
+            turn.players = none
             views.owners[k] = some(turn)
         }
         views.wave = some(turns)
@@ -41572,7 +41675,7 @@ impl Network {
         return now
     }
 
-    fn tick_owner(mut self, d: usize, before: u64, owner: usize, single: bool) {
+    fn tick_owner(mut self, d: usize, before: u64, owner: usize, single: bool, views: mut MobViews) {
         var any_work = false
         if let es_ref = self.entities[d] {
             any_work = es_ref.list.has_work_before(before)
@@ -41598,12 +41701,21 @@ impl Network {
             return
         }
         var players = List<Follower>()
+        var local: Shared<List<Follower>>? = none
         // A regional owner can drain its queue (not single) and still need
         // its own cut. Only an unsplit level shares followers across slices.
         if self.entities[d]!.regions != none {
-            players = self.owner_followers(d, f, owner)
+            self.prepare_region_followers(d, mut views)
+            if let cached = views.cached(owner) {
+                if self.entities[d]!.list.check_entities {
+                    assert(cached.value == self.owner_followers(d, f, owner))
+                }
+                local = some(cached)
+            } else {
+                local = some(views.remember(owner, self.owner_followers(d, f, owner)))
+            }
             var es = self.take_entities(d)
-            es.list.players_now = players.copy()
+            es.list.set_regional_players(local!)
             es.list.frozen = not self.tick_rate.runs
             es.list.crash_test = self.crash_test_entity.copy()
             self.put_entities(d, es)
@@ -41615,38 +41727,17 @@ impl Network {
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
         loop {
-            var got_pending = false
-            var ticking_one: i32? = none
-            var sounds_one = List<EntitySound>()
-            var ghast_syncs_one = List<GhastSync>()
-            if not single and not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
-                let (done_all, yielded_for_slow, f_ticking, f_sounds, f_syncs) = self.tick_items_fast(d, before, f, min_y, fast, players)
-                if done_all {
-                    break
-                }
-                if not yielded_for_slow {
-                    got_pending = true
-                    ticking_one = f_ticking
-                    sounds_one = f_sounds
-                    ghast_syncs_one = f_syncs
-                }
+            let step = if let region = local {
+                self.tick_owner_step(d, before, f, min_y, fast, region.value, single, mut pushed)
+            } else {
+                self.tick_owner_step(d, before, f, min_y, fast, players, single, mut pushed)
             }
-            if not got_pending {
-                let (going, s_ticking, s_sounds, s_syncs) = self.tick_one(d, before, f, players, single)
-                if not going {
-                    break
-                }
-                ticking_one = s_ticking
-                sounds_one = s_sounds
-                ghast_syncs_one = s_syncs
-            }
-            let attacked = self.finish_tick_one(d, ticking_one, f, players, mut sounds_one, ghast_syncs_one, mut pushed)
-            // Its `tick` callbacks and what it queued, as its turn ends (CAL-2160, D2371).
-            self.entity_turn_callbacks(d)
+            let attacked = step else break
             if attacked {
                 players = self.owner_followers(d, f, owner)
                 var again = self.take_entities(d)
-                again.list.players_now = players.copy()
+                local = none
+                again.list.set_players_now(players.copy())
                 self.put_entities(d, again)
             }
             if single {
@@ -41677,6 +41768,39 @@ impl Network {
         }
         // The blocks sent again, which the entities have read, let go (CAL-157).
         self.levels[d].sent.clear()
+    }
+
+    // None at the end of the slice. An attack asks the caller for fresh players.
+    fn tick_owner_step(mut self, d: usize, before: u64, f: Facts, min_y: i32, fast: bool, players: List<Follower>, single: bool, pushed: mut List<i32>) -> bool? {
+        var got_pending = false
+        var ticking_one: i32? = none
+        var sounds_one = List<EntitySound>()
+        var ghast_syncs_one = List<GhastSync>()
+        if not single and not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
+            let (done_all, yielded_for_slow, f_ticking, f_sounds, f_syncs) = self.tick_items_fast(d, before, f, min_y, fast, players)
+            if done_all {
+                return none
+            }
+            if not yielded_for_slow {
+                got_pending = true
+                ticking_one = f_ticking
+                sounds_one = f_sounds
+                ghast_syncs_one = f_syncs
+            }
+        }
+        if not got_pending {
+            let (going, s_ticking, s_sounds, s_syncs) = self.tick_one(d, before, f, players, single)
+            if not going {
+                return none
+            }
+            ticking_one = s_ticking
+            sounds_one = s_sounds
+            ghast_syncs_one = s_syncs
+        }
+        let attacked = self.finish_tick_one(d, ticking_one, f, players, mut sounds_one, ghast_syncs_one, mut pushed)
+        // Its `tick` callbacks and what it queued, as its turn ends (CAL-2160, D2371).
+        self.entity_turn_callbacks(d)
+        return some(attacked)
     }
 
     // Whether a player of the level `d` but a spectator is in the way of the moving piston `p`,
@@ -42077,27 +42201,22 @@ impl Network {
             }
             fast_es.list.skip_idle(before, self.levels[d], players)
             let ticking = fast_es.list.next_up(before)
-            if let id = ticking {
-                // A mob a plugin's `mob_ai` claimed takes its orders in `tick_one` first (CAL-1568).
-                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_called(id) {
-                    yielded_for_slow = true
-                    break
-                }
-                let unfrozen = not fast_es.list.frozen or fast_es.list.carries_a_player(id)
-                if unfrozen and fast_es.list.has_equipment(id) and (fast_es.list.is_mob(id) or fast_es.list.is_stand(id)) and not fast_es.list.is_riding(id) and fast_es.list.mob_wears_effects(id, codecs, "minecraft:tick") {
-                    yielded_for_slow = true
-                    break
-                }
-            }
-            self.portal_known_of.clear()
             var p_ent_info: (i32, i32, i32)? = none
             var p_ent_t0: u64 = 0
-            if let id = ticking {
-                if let (ekind, ecx, ecz) = fast_es.list.type_and_chunk(id) {
-                    self.levels[d].cache_chunk_for_reads(ChunkPos { x: ecx, z: ecz }.pack())
-                    if self.profiler.active {
-                        p_ent_info = some((ekind, ecx, ecz))
-                    }
+            let (separate, place) = if let id = ticking {
+                fast_es.list.fast_tick_info(id, codecs, self.profiler.active)
+            } else {
+                (false, none)
+            }
+            if separate {
+                yielded_for_slow = true
+                break
+            }
+            self.portal_known_of.clear()
+            if let (_, ecx, ecz) = place {
+                self.levels[d].cache_chunk_for_reads(ChunkPos { x: ecx, z: ecz }.pack())
+                if self.profiler.active {
+                    p_ent_info = place
                 }
             }
             if self.profiler.active {
@@ -42579,6 +42698,7 @@ impl Network {
         }
         for (id, xa, za) in es.list.take_player_pushes() {
             self.push_player_by(id, xa, za)
+            self.invalidate_region_followers()
             pushed.push(id)
         }
         let picked = es.list.take_thrown_picked()
@@ -63939,7 +64059,12 @@ impl Network {
         return some(f)
     }
 
+    fn invalidate_region_followers(mut self) {
+        self.follower_revision = self.follower_revision.wrapping_add(1)
+    }
+
     fn clear_tick_followers(mut self) {
+        self.invalidate_region_followers()
         self.tick_followers_dim = none
         self.tick_followers = none
         self.tick_followers_slot_idx.clear()
@@ -64013,7 +64138,7 @@ impl Network {
     fn sync_tick_followers_es(mut self, d: usize, f: Facts, players: List<Follower>) {
         var es = self.take_entities(d)
         self.turn_dependencies(d, f, mut es.list, players)
-        es.list.players_now = players.copy()
+        es.list.set_players_now(players.copy())
         es.list.frozen = not self.tick_rate.runs
         es.list.crash_test = self.crash_test_entity.copy()
         self.put_entities(d, es)
@@ -64599,18 +64724,67 @@ impl Network {
         state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.conn.slot())
     }
 
-    fn sync_see_snapshots(mut self, d: usize, con: Connection) {
+    // Refresh one tracker through a single map entry. A missing or lent entity
+    // makes the whole snapshot unusable, even if earlier entries were updated.
+    fn sync_see_tracker(tr: mut Tracker, list: mut Entities, id: i32, player: bool, max_step: mut f64) -> bool? {
+        let dirty = tr.riders != tr.see_snap_riders or tr.see_vis_gen != tr.see_snap_vis_gen
+        tr.see_snap_riders = tr.riders
+        tr.see_snap_vis_gen = tr.see_vis_gen
+        if player {
+            return some(dirty)
+        }
+        let (x, z, needs) = list.track_place(id) else return none
+        if needs {
+            list.settle(id)
+        }
+        let chunk = ChunkPos.containing(x, z).pack()
+        if tr.see_snap_valid and x == tr.see_snap_x and z == tr.see_snap_z and chunk == tr.see_snap_ck {
+            return some(dirty)
+        }
+        let same_chunk = tr.see_snap_valid and chunk == tr.see_snap_ck
+        let dx = x - tr.see_snap_x
+        let dz = z - tr.see_snap_z
+        tr.see_snap_x = x
+        tr.see_snap_z = z
+        tr.see_snap_ck = chunk
+        tr.see_snap_valid = true
+        if not same_chunk {
+            return some(true)
+        }
+        let d2 = dx * dx + dz * dz
+        if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
+            return some(true)
+        }
+        let step = d2.sqrt()
+        if step > max_step {
+            max_step = step
+        }
+        return some(dirty)
+    }
+
+    // Only the scan just completed by this move can replace a live lookup.
+    // It settled every entity that changed section before returning.
+    fn see_place(list: Entities, id: i32, tr: Tracker, fresh: bool, check_section: bool) -> (f64, f64, bool)? {
+        if fresh and tr.see_snap_valid {
+            return some((tr.see_snap_x, tr.see_snap_z, false))
+        }
+        if check_section { return list.track_place(id) }
+        let (x, z) = list.place_across(id) else return none
+        return some((x, z, false))
+    }
+
+    fn sync_see_snapshots(mut self, d: usize, con: Connection) -> bool {
         if d >= self.entities.len() {
-            return
+            return false
         }
         var did_entity_sync = false
+        var all_ok = true
         if let es = mut self.entities[d] {
             if es.see_state == none {
                 es.see_state = some(Box(TrackSeeState()))
             }
             let need_entity_sync = es.see_state!.value.snap_epoch != es.see_state!.value.mut_epoch
             var max_step = 0.0
-            var all_ok = true
             var dirty_new = List<(i32, bool)>()
             if need_entity_sync {
                 did_entity_sync = true
@@ -64618,61 +64792,13 @@ impl Network {
                     riders_ranges(mut es)
                 }
                 for (id, is_player) in es.tracked {
-                    if not es.trackers.contains(id) {
+                    var synced: bool? = none
+                    if let tr = mut es.trackers.find(id) {
+                        synced = Network.sync_see_tracker(mut tr, mut es.list, id, is_player, mut max_step)
+                    }
+                    let dirty_id = synced else {
                         all_ok = false
                         break
-                    }
-                    var dirty_id = false
-                    let r_now = es.trackers[id].riders
-                    if r_now != es.trackers[id].see_snap_riders {
-                        es.trackers[id].see_snap_riders = r_now
-                        dirty_id = true
-                    }
-                    let vg_now = es.trackers[id].see_vis_gen
-                    if vg_now != es.trackers[id].see_snap_vis_gen {
-                        es.trackers[id].see_snap_vis_gen = vg_now
-                        dirty_id = true
-                    }
-                    if not is_player {
-                        let (ex, ez, needs) = es.list.track_place(id) else {
-                            all_ok = false
-                            break
-                        }
-                        if needs {
-                            es.list.settle(id)
-                        }
-                        let ec = ChunkPos.containing(ex, ez).pack()
-                        if es.trackers[id].see_snap_valid {
-                            let ox = es.trackers[id].see_snap_x
-                            let oz = es.trackers[id].see_snap_z
-                            let oc = es.trackers[id].see_snap_ck
-                            if ex != ox or ez != oz or ec != oc {
-                                es.trackers[id].see_snap_x = ex
-                                es.trackers[id].see_snap_z = ez
-                                es.trackers[id].see_snap_ck = ec
-                                if ec != oc {
-                                    dirty_id = true
-                                } else {
-                                    let dx = ex - ox
-                                    let dz = ez - oz
-                                    let d2 = dx * dx + dz * dz
-                                    if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
-                                        dirty_id = true
-                                    } else {
-                                        let step = d2.sqrt()
-                                        if step > max_step {
-                                            max_step = step
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            es.trackers[id].see_snap_x = ex
-                            es.trackers[id].see_snap_z = ez
-                            es.trackers[id].see_snap_ck = ec
-                            es.trackers[id].see_snap_valid = true
-                            dirty_id = true
-                        }
                     }
                     if dirty_id {
                         dirty_new.push((id, is_player))
@@ -64736,6 +64862,7 @@ impl Network {
         if did_entity_sync {
             self.items_see_snap_scans += 1
         }
+        return did_entity_sync and all_ok
     }
 
     fn apply_items_see_changes(mut self, d: usize, con: mut Connection, changed: List<(i32, bool)>, changed_self: List<(u64, usize)>) {
@@ -64804,8 +64931,9 @@ impl Network {
                 }
             }
             let synced_riders = can_fast and mine and self.see_cache_enabled and self.coming_full == none
+            var fresh = false
             if synced_riders {
-                self.sync_see_snapshots(d, con)
+                fresh = self.sync_see_snapshots(d, con)
                 var cache_done = false
                 var fast_skip = false
                 var multi_fallback = false
@@ -64958,7 +65086,7 @@ impl Network {
                                                         ok_cache = false
                                                         break
                                                     }
-                                                    let (ex, ez, _) = es_ref.list.track_place(id) else {
+                                                    let (ex, ez, _) = Network.see_place(es_ref.list, id, tr_ref, fresh, false) else {
                                                         ok_cache = false
                                                         break
                                                     }
@@ -65006,7 +65134,7 @@ impl Network {
                                                         ok_cache = false
                                                         break
                                                     }
-                                                    let (ex, ez, _) = es_ref.list.track_place(id) else {
+                                                    let (ex, ez, _) = Network.see_place(es_ref.list, id, tr_ref, fresh, false) else {
                                                         ok_cache = false
                                                         break
                                                     }
@@ -65378,7 +65506,7 @@ impl Network {
                             break
                         }
                         if not player {
-                            let (ex, ez, needs) = es_ref.list.track_place(id) else {
+                            let (ex, ez, needs) = Network.see_place(es_ref.list, id, tr_ref, fresh, true) else {
                                 ok_fast = false
                                 break
                             }
@@ -65941,6 +66069,10 @@ impl Network {
     // where `list.place_across` can't read it, for it to be lent as before (CAL-570).
     fn sight_unchanged(self, tr: Tracker, list: Entities, id: i32, con: Connection) -> bool {
         let (x, z) = list.place_across(id) else return false
+        return self.sight_unchanged_at(tr, x, z, con)
+    }
+
+    fn sight_unchanged_at(self, tr: Tracker, x: f64, z: f64, con: Connection) -> bool {
         if not in_world(con) {
             return true
         }
@@ -66405,7 +66537,7 @@ impl Network {
         // none, darkening the screen.
         if let bar = l.body.bar {
             let name = match l.body.bar_name {
-                some(n) => n.copy(),
+                some(n) => n.value.copy(),
                 none => living_display_name(l, String("minecraft:wither")),
             }
             let shown = BossShown { name: name, progress: l.body.bar_progress, color: 5, overlay: 0, flags: 1u8 }
@@ -69128,7 +69260,7 @@ impl Network {
     // (CAL-1138): `bar_named`'s name in its team's colour, prefix and suffix.
     fn wither_bar_in_team(self, mb: mut Mob) {
         let plain = mb.bar_named_name() else return
-        mb.living.body.bar_name = some(self.shown_in_own_team(plain, mb.living.body.uuid))
+        mb.living.body.bar_name = some(Box(self.shown_in_own_team(plain, mb.living.body.uuid)))
     }
 
     // `mob_after_load`, the level `d`'s entities `list`.
@@ -77021,9 +77153,8 @@ impl Network {
                 continue
             }
             let slot = self.slot_of_entity(tid) else continue
-            var other = self.connections[slot].take() else continue
+            let other = mut self.connections[slot] else continue
             if other.player.sleeping != none or other.player.no_physics or con.player.no_physics {
-                self.connections[slot] = some(other)
                 continue
             }
             if let q = push_between(other.player.x, other.player.z, con.player.x, con.player.z) {
@@ -77033,7 +77164,6 @@ impl Network {
                     player_push(mut con, oxa, 0.0, oza)
                 }
             }
-            self.connections[slot] = some(other)
         }
     }
 
@@ -78664,8 +78794,10 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         if swimming(con) {
             // `getLookAngle().y`, `-Mth.sin` of their pitch.
@@ -78835,10 +78967,9 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
-        var body = body_of(mut con, lf, self.world.portal_delay == 0)
-        let stepped = body.step_on_block(f, t, self.levels[d])
+        self.prepare_moving(f)
+        var body = body_of(mut con, self.living_facts!, self.world.portal_delay == 0)
+        let stepped = body.step_on_block(f, self.item_facts!, self.levels[d])
         var moves = List<Movement>()
         if let from = pushed_from {
             moves.push(Movement { from: from, to: (body.body.x, body.body.y, body.body.z) })
@@ -78847,9 +78978,6 @@ impl Network {
             moves = body.final_moves()
         }
         body_back(mut con, body)
-        self.living_facts = some(lf)
-        self.movement = some(m)
-        self.item_facts = some(t)
         match stepped {
             Stepped.Magma => self.player_hurt_by(mut con, "hot_floor", 1.0f32),
             Stepped.Ore((x, y, z)) => {
@@ -80776,7 +80904,7 @@ impl Network {
                 var es = self.take_entities(d)
                 // The players here where they are now, which a happy ghast boarded looks for above
                 // it (CAL-950).
-                es.list.players_now = self.players_as_targets(d)
+                es.list.set_players_now(self.players_as_targets(d))
                 _ = es.list.start_riding(r, vehicle, true)
                 let said = es.list.take_said()
                 let synced = es.list.take_synced()
@@ -80810,8 +80938,10 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         let lava = con.player.lava > 0.0
         if con.player.fire > 0 {
             if con.player.fire % 20 == 0 and not lava {
@@ -80982,18 +81112,7 @@ impl Network {
         }
         for dim in dims {
             let es = self.take_entities(dim)
-            var state = 0
-            if es.list.is_mob(id) {
-                let m = es.list.mob(id)
-                if not m.living.body.removed {
-                    state = if m.living.health() > 0.0f32 { 1 } else { -1 }
-                }
-            } else if es.list.is_stand(id) {
-                let a = es.list.stand(id)
-                if not a.living.body.removed {
-                    state = if a.living.health() > 0.0f32 { 1 } else { -1 }
-                }
-            }
+            let state = es.list.living_state(id) ?? 0
             self.put_entities(dim, es)
             if state != 0 {
                 return state
@@ -81010,15 +81129,20 @@ impl Network {
         self.living_facts = some(lf)
     }
 
-    // The facts a player's moves are run with, lent out of the server till they're given back,
-    // made as they're first needed: the living's, the movement's and the bodies' (D419).
-    fn lend_moving(mut self, f: Facts) -> (LivingFacts, MovementStates, BodyFacts)? {
+    // Build these lazily, including when a nested move has borrowed them.
+    fn prepare_moving(mut self, f: Facts) {
         if self.movement == none {
             self.movement = some(MovementStates.new(f))
         }
         if self.item_facts == none {
             self.item_facts = some(self.made_item_facts(f))
         }
+    }
+
+    // The facts a player's moves are run with, lent out of the server till they're given back,
+    // made as they're first needed: the living's, the movement's and the bodies' (D419).
+    fn lend_moving(mut self, f: Facts) -> (LivingFacts, MovementStates, BodyFacts)? {
+        self.prepare_moving(f)
         let lf = self.living_facts.take() else return none
         let m = self.movement.take() else {
             self.living_facts = some(lf)
@@ -81098,17 +81222,16 @@ impl Network {
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
         let value = self.world.dims[d].environment.value(at, self.world.clocks, rain, thunder)
-        self.levels[d].straw_leave_default = BedRule.of(self.world.dims[d].environment.rule_of(value), true).destroy_on_leave
+        self.levels[d].straw_leave_default = BedRule.destroyed_on_leave(self.world.dims[d].environment.rule_of(value), true)
         self.levels[d].straw_leave_biomes.clear()
         if not self.biomes_set(d, at) {
             return
         }
         for i in 0..self.world.mobs[d].attributes.value.len() {
-            let biome = self.world.mobs[d].attributes.value[i].copy()
             var destroy: bool? = none
-            if self.world.dims[d].environment.sets(at, biome) {
-                let biome_value = self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder)
-                destroy = some(BedRule.of(self.world.dims[d].environment.rule_of(biome_value), true).destroy_on_leave)
+            if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[i]) {
+                let biome_value = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[i], self.world.clocks, rain, thunder)
+                destroy = some(BedRule.destroyed_on_leave(self.world.dims[d].environment.rule_of(biome_value), true))
             }
             self.levels[d].straw_leave_biomes.push(destroy)
         }
@@ -81120,12 +81243,7 @@ impl Network {
         if d >= self.world.mobs.len() {
             return false
         }
-        for biome in self.world.mobs[d].attributes.value {
-            if self.world.dims[d].environment.sets(at, biome) {
-                return true
-            }
-        }
-        return false
+        return self.world.dims[d].environment.any_biome_sets(at, self.world.mobs[d].attributes.value)
     }
 
     // The environment attribute `at` of the level `d` at the block x, y, z (D574, D576), with the
@@ -94914,7 +95032,7 @@ impl Network {
         }
         // A tame one's hurt by the player named now, them and what they hold, for its owner's
         // message (CAL-701).
-        if let tracker = mob.living.combat.take() {
+        if let tracker = mob.living.take_combat() {
             var c = tracker
             if let p = con.profile {
                 for i in 0..c.entries.len() {
@@ -94924,7 +95042,7 @@ impl Network {
                     }
                 }
             }
-            mob.living.combat = some(c)
+            mob.living.put_combat(c)
         }
         mob.trade_pays = false
         if source.player != none {
@@ -108846,13 +108964,17 @@ impl Network {
         if not asks.related and not (asks.data and not body.passengers.is_empty()) {
             return base
         }
-        var players = if asks.related { self.players_looted(d, asks.copy()) } else { List<(i32, LootEntity)>() }
-        for p in extra {
-            players.push(p.copy())
+        // Only a passenger, vehicle or mob target can lead back to a player. Still let
+        // lent_related fill in the empty lists when those relationships were requested.
+        var players = List<(i32, LootEntity)>()
+        if asks.related and (not body.passengers.is_empty() or body.vehicle != none or (mob and target != none)) {
+            players = self.players_looted(d, asks.copy())
+            for p in extra {
+                players.push(p.copy())
+            }
+            // A related entity can point back to the one lent out of the level.
+            players.push((body.id, base.copy()))
         }
-        // It too, as it's read already, as the entities about it are about it in turn, and it
-        // isn't among them while it's lent.
-        players.push((body.id, base.copy()))
         return list.lent_related(base, body.x, body.z, body.passengers.copy(), body.vehicle, target, mob, asks, players)
     }
 
@@ -108984,10 +109106,11 @@ impl Network {
         if d >= self.entities.len() or self.entities[d] == none {
             return e
         }
-        let players = self.players_looted(d, asks)
+        let passengers = self.entities[d]!.list.passengers_of(id)
+        let players = if rides != none or not passengers.is_empty() { self.players_looted(d, asks) } else { List<(i32, LootEntity)>() }
         let es = self.take_entities(d)
         var riders = List<LootEntity>()
-        for p in es.list.passengers_of(id) {
+        for p in passengers {
             riders.push(player_or_entity(es, p, asks, players))
         }
         e.passengers = some(riders)
@@ -113107,7 +113230,7 @@ impl Network {
         var es = self.take_entities(d)
         // The players here where they are now, which a happy ghast boarded looks for above
         // it (CAL-950).
-        es.list.players_now = self.players_as_targets(d)
+        es.list.set_players_now(self.players_as_targets(d))
         let before_pos = es.list.place(id)
         let on = es.list.start_riding(id, vid, force)
         if on and es.list.vehicle_of(id) == none {
@@ -120283,8 +120406,10 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let (dx, dy, dz) = (x - fx, y - fy, z - fz)
         let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, x, y, z)
@@ -120348,12 +120473,14 @@ impl Network {
             return
         }
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else {
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else {
             uncollided(mut con, dx, dy, dz)
             self.moved_from(mut con, was)
             return
         }
-        let (lf, m, t) = lent
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         if con.player.on_ground and not ground and dy > 0.0 {
             self.jump(mut con, f, m, t)
         }
@@ -121129,7 +121256,7 @@ impl Network {
         let y = i32.saturate(b.min_y.floor())
         for cz in i32.saturate(b.min_z.floor()) >> 4..=i32.saturate(b.max_z.floor()) >> 4 {
             for cx in i32.saturate(b.min_x.floor()) >> 4..=i32.saturate(b.max_x.floor()) >> 4 {
-                if self.levels[d].state_here(cx * 16, y, cz * 16) == none {
+                if not self.levels[d].loaded_at(cx * 16, y, cz * 16) {
                     return false
                 }
             }
@@ -140530,7 +140657,7 @@ pub fn named_weapon(held: own Tag?, items: ItemCodecs) -> Component? {
 fn bar_rename(body: Body) -> ClientboundBossEvent? {
     let bar = body.bar else return none
     let name = body.bar_name else return none
-    return some(ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Name(name.copy()) })
+    return some(ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Name(name.value.copy()) })
 }
 
 // The living entity `living`'s name as vanilla shows it, of the type `kind`, its custom name as

@@ -339,12 +339,37 @@ impl CowItems {
 pub struct EntityData {
     items: CowItems = CowItems()
     dirty: bool = false
+    // A clear bit means byte, number and flag all return zero for this ID.
+    // Most mobs have no flags, frozen ticks, arrows or stingers to look up.
+    nonzero: u32 = 0u32
     // Bit `id` (63 for every ID from 63 on) for a value `set`, `force` or `take_first` wrote, so
     // a clear bit's value is still what it was defined as.
     touched: u64 = 0u64
 }
 
 impl EntityData {
+    fn note_scalar(mut self, id: usize, value: Value) {
+        if id >= 32 {
+            return
+        }
+        let bit = 1u32 << u32.wrap(id)
+        let set = match value {
+            Value.Byte(b) => b != 0i8,
+            Value.Number(n) => n != 0,
+            Value.Bool(b) => b,
+            _ => false,
+        }
+        if set {
+            self.nonzero |= bit
+        } else {
+            self.nonzero &= ~bit
+        }
+    }
+
+    fn zero_scalar(self, id: usize) -> bool {
+        return id < 32 and self.nonzero & (1u32 << u32.wrap(id)) == 0u32
+    }
+
     /// Trims unused doubling slack after initial entity data definitions.
     pub fn shrink(mut self) {
         self.items.shrink()
@@ -362,7 +387,7 @@ impl EntityData {
 
     /// Exact equality of every item and dirty flag for `CALCITE_CHECK_ENTITIES`.
     pub fn equals_for_check(self, other: EntityData) -> bool {
-        if self.dirty != other.dirty {
+        if self.dirty != other.dirty or self.nonzero != other.nonzero {
             return false
         }
         return self.items.view(|a: List<Item>| other.items.view(|b: List<Item>| {
@@ -382,6 +407,7 @@ impl EntityData {
     /// `define`: the next value, its ID the count before it, as it starts, not changed.
     pub fn define(mut self, serializer: i32, value: own Value) {
         var xs = self.items.take_own()
+        self.note_scalar(xs.len(), value)
         xs.push(Item { serializer: serializer, value: value.copy(), initial: value })
         self.items.put_own(xs)
     }
@@ -390,6 +416,7 @@ impl EntityData {
     /// type whose value is drawn as it's defined defines it, a zombie villager its villager data.
     pub fn redefine(mut self, id: usize, value: own Value) {
         var xs = self.items.take_own()
+        self.note_scalar(id, value)
         xs[id].value = value.copy()
         xs[id].initial = value
         self.items.put_own(xs)
@@ -401,6 +428,7 @@ impl EntityData {
         var xs = self.items.take_own()
         let src = from.items.copy_list()
         for i in 0..n {
+            self.note_scalar(i, src[i].value)
             xs[i].value = src[i].value.copy()
             xs[i].dirty = src[i].dirty
         }
@@ -423,6 +451,7 @@ impl EntityData {
         if unchanged {
             return
         }
+        self.note_scalar(id, value)
         var xs = self.items.take_own()
         xs[id].value = value
         xs[id].dirty = true
@@ -458,6 +487,7 @@ impl EntityData {
     /// `set(id, value, true)`, forced (CAL-484): the value `id` made `value` and changed whether
     /// or not that's what it was, as a display's interpolation delay is set.
     pub fn force(mut self, id: usize, value: own Value) {
+        self.note_scalar(id, value)
         var xs = self.items.take_own()
         xs[id].value = value
         xs[id].dirty = true
@@ -503,6 +533,9 @@ impl EntityData {
     /// and the others like it give their default where there's no value `id`, as a player's data
     /// before it's in the world has none (#9).
     pub fn byte(self, id: usize) -> i8 {
+        if self.zero_scalar(id) {
+            return 0i8
+        }
         return self.items.view(|xs: List<Item>| if id >= xs.len() {
             0i8
         } else {
@@ -514,6 +547,9 @@ impl EntityData {
     }
 
     pub fn number(self, id: usize) -> i32 {
+        if self.zero_scalar(id) {
+            return 0
+        }
         return self.items.view(|xs: List<Item>| if id >= xs.len() {
             0
         } else {
@@ -549,6 +585,9 @@ impl EntityData {
 
     /// The value `id` as a bool, false for a value of another kind.
     pub fn flag(self, id: usize) -> bool {
+        if self.zero_scalar(id) {
+            return false
+        }
         return self.items.view(|xs: List<Item>| if id >= xs.len() {
             false
         } else {

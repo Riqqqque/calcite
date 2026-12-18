@@ -1999,6 +1999,13 @@ pub enum RiderTold {
     Gone(i32)
 }
 
+// A region's cut and the live mob can read the same hurts until the next
+// hit, a name change or expiry. Empty histories stay inline.
+enum MobCombat {
+    Live(CombatTracker)
+    Saved(Shared<CombatTracker>)
+}
+
 /// A living entity.
 pub struct Living {
     /// What every entity has; its type, by its ID in the entity type registry; its attributes and
@@ -2221,7 +2228,7 @@ pub struct Living {
     /// of who hurt it are found as it dies, as vanilla's death message names them then, or as they
     /// were as it was hurt where they're gone (CAL-701); where a fall began is the block it last
     /// climbed, as its ward has it, or water (CAL-701).
-    pub combat: CombatTracker? = none
+    combat: MobCombat? = none
     /// How far it fell where the hurt it's taking is its fall's, dealt after its move's reset
     /// that, `fallDistance` as `causeFallDamage` had it (CAL-201).
     pub hurt_fall: f64? = none
@@ -2367,7 +2374,8 @@ pub struct Living {
     /// What it wears and holds, `equipment`, by `EquipmentSlot`'s order, and that as it last looked
     /// at it, `lastEquipmentItems`, nothing at first (CAL-156).
     pub equipment: List<Tag?> = List<Tag?>()
-    last_equipment: List<Tag?> = List<Tag?>()
+    // Frozen turns can share the previous slots until a change is detected.
+    last_equipment: Shared<List<Tag?>> = Shared(List<Tag?>())
     /// The boxes a random teleport of it meets, `noCollision`'s `noEntityCollision`, as its level
     /// gave them for its tick where it may teleport so, `teleport_colliders` (CAL-1107).
     pub teleport_boxes: List<Aabb> = List<Aabb>()
@@ -2409,6 +2417,50 @@ fn section_at(x: f64, y: f64, z: f64) -> (i32, i32, i32) {
 }
 
 impl Living {
+    pub fn share_combat(mut self) {
+        let history = self.combat.take() else return
+        self.combat = some(match history {
+            MobCombat.Live(c) => if c.entries.is_empty() { MobCombat.Live(c) } else { MobCombat.Saved(Shared(c)) },
+            saved => saved,
+        })
+    }
+
+    pub fn copy_combat(self) -> CombatTracker? {
+        let history = self.combat else return none
+        return some(match history {
+            MobCombat.Live(c) => c.copy(),
+            MobCombat.Saved(c) => c.value.copy(),
+        })
+    }
+
+    pub fn take_combat(mut self) -> CombatTracker? {
+        let history = self.combat.take() else return none
+        return some(match history {
+            MobCombat.Live(c) => c,
+            MobCombat.Saved(c) => c.value.copy(),
+        })
+    }
+
+    pub fn put_combat(mut self, c: own CombatTracker) {
+        self.combat = some(MobCombat.Live(c))
+    }
+
+    fn expired_combat(self) -> CombatTracker? {
+        let history = self.combat else return none
+        let tick = self.body.tick_count
+        let alive = self.alive()
+        return match history {
+            MobCombat.Live(c) => c.after_expiry(tick, alive),
+            MobCombat.Saved(c) => c.value.after_expiry(tick, alive),
+        }
+    }
+
+    pub fn recheck_combat(mut self) {
+        if let done = self.expired_combat() {
+            self.put_combat(done)
+        }
+    }
+
     /// Its listeners registered where they are as its tracking starts, `onTrackingStart`'s
     /// `DynamicGameEventListener.add` (CAL-613), its feet's section kept. Whether it has any, whose
     /// radii its level sends those who see it and ask for `game_event_listeners`, `sendDebugInfo`.
@@ -2528,7 +2580,7 @@ impl Living {
         var body = Body.made(id, seed, x, y, z, width, height, eyes, 0.0)
         body.alive = true
         let drawn = if bound > 0 { body.random.next_int_below(bound) } else { -1 }
-        var l = Living { body: body, kind: kind, attributes: Attributes.of_type(kind), data: data, small_fall: String("entity.generic.small_fall"), big_fall: String("entity.generic.big_fall"), swim: String("entity.generic.swim"), equipment: unworn(), last_equipment: unworn() }
+        var l = Living { body: body, kind: kind, attributes: Attributes.of_type(kind), data: data, small_fall: String("entity.generic.small_fall"), big_fall: String("entity.generic.big_fall"), swim: String("entity.generic.swim"), equipment: unworn(), last_equipment: Shared(unworn()) }
         l.refresh_body(lf)
         let most = l.max_health(lf)
         l.set_health(lf, most)
@@ -2640,34 +2692,20 @@ impl Living {
     /// What it wore in the slot `slot` as its equipment was last looked at, `lastEquipmentItems`
     /// (CAL-402).
     pub fn last_worn(self, slot: usize) -> Tag? {
-        return self.last_equipment[slot].copy()
+        return self.last_equipment.value[slot].copy()
     }
 
     pub fn detect_equipment<W: Wearing>(mut self, items: W, heard: usize) {
-        var any_changed = false
-        for slot in 0..self.equipment.len() {
-            if self.last_equipment[slot] == none and self.equipment[slot] == none {
-                continue
-            }
-            if not same_stack(self.last_equipment[slot].copy(), self.equipment[slot].copy()) {
-                any_changed = true
-                break
-            }
-        }
-        if not any_changed {
-            return
-        }
         var changed = List<usize>()
         for slot in 0..self.equipment.len() {
-            if self.last_equipment[slot] == none and self.equipment[slot] == none {
-                continue
-            }
-            if not same_stack(self.last_equipment[slot].copy(), self.equipment[slot].copy()) {
+            if not same_stack(self.last_equipment.value[slot], self.equipment[slot]) {
                 changed.push(slot)
             }
         }
-        let now = self.equipment.copy()
-        let swapped = equip(mut self.attributes, mut self.last_equipment, now, items)
+        if changed.is_empty() { return }
+        var previous = self.last_equipment.value.copy()
+        let swapped = equip(mut self.attributes, mut previous, self.equipment, items)
+        self.last_equipment = Shared(previous)
         var sent = List<(usize, Tag?)>()
         for slot in changed {
             if swapped and slot <= 1 {
@@ -3182,12 +3220,12 @@ impl Living {
         if damage != 0.0f32 {
             // `recordDamage` (CAL-201), with where it fell from, `getCurrentFallLocation`: the
             // block it last climbed, as its ward found it (CAL-701), else water where it's in it.
-            if let tracker = self.combat.take() {
+            if let tracker = self.take_combat() {
                 var c = tracker
                 let fell_from = if self.last_climbable != none { some(ward.climbed ?? OTHER_CLIMBABLE_FALL) } else if self.body.in_water { some(WATER_FALL) } else { none }
                 let entry = CombatEntry { kind: d.kind, cause: d.cause, direct: d.direct, damage: damage, fall_location: fell_from, fall_distance: f32.nearest(self.hurt_fall ?? self.body.fall) }
                 _ = c.record(entry, self.body.tick_count, self.health() > 0.0f32, d.living_cause or d.player != none)
-                self.combat = some(c)
+                self.put_combat(c)
             }
             let now = self.health()
             self.set_health(lf, now - damage)
@@ -3880,7 +3918,7 @@ impl Living {
     pub fn wearing_freeze_immune(self, lf: LivingFacts) -> bool {
         for slot in 2usize..7usize {
             if slot < self.equipment.len() {
-                let id = held_item(self.equipment[slot].copy())
+                let id = held_item(self.equipment[slot])
                 if not id.is_empty() and lf.freeze_immune.contains(id) {
                     return true
                 }
@@ -3935,7 +3973,7 @@ impl Living {
         if self.body.player {
             return self.body.walks_on_snow
         }
-        return self.snow_walker or (2 < self.equipment.len() and held_item(self.equipment[2].copy()) == "minecraft:leather_boots")
+        return self.snow_walker or (2 < self.equipment.len() and held_item(self.equipment[2]) == "minecraft:leather_boots")
     }
 
     /// `Entity.freezeForTicks`: adds `ticks` to `DATA_TICKS_FROZEN` (capped at `TICKS_TO_FREEZE`)
@@ -4483,15 +4521,15 @@ impl Living {
         _ = t
         _ = blocks
         let frozen = self.data.number(TICKS_FROZEN)
-        let can = self.can_freeze(lf)
+        let can = frozen != 0 and self.can_freeze(lf)
         let thawed = if not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)) { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
         self.data.set(TICKS_FROZEN, Value.Number(thawed))
-        let snow = powder_snow_id()
         if thawed > 0 {
+            let snow = Identifier { namespace: "minecraft", path: String(POWDER_SNOW_PATH) }
             let part = f32.nearest(f64(thawed.min(TICKS_TO_FREEZE))) / f32.nearest(f64(TICKS_TO_FREEZE))
             self.attributes.replace(lf.movement_speed, Modifier { id: snow, amount: f64(-0.05f32 * part), operation: ADD_VALUE })
         } else {
-            self.attributes.take_off(lf.movement_speed, snow)
+            self.attributes.take_off_minecraft(lf.movement_speed, POWDER_SNOW_PATH)
         }
         return self.body.tick_count % 40 == 0 and thawed >= TICKS_TO_FREEZE and can
     }
@@ -7628,9 +7666,7 @@ fn flag(b: bool) -> Tag {
 }
 
 // `SPEED_MODIFIER_POWDER_SNOW_ID`.
-fn powder_snow_id() -> Identifier {
-    return Identifier { namespace: "minecraft", path: "powder_snow" }
-}
+const POWDER_SNOW_PATH: str = "powder_snow"
 
 // The number saved as `key` as a float, as `getFloatOr` reads it, or `fallback`.
 fn float_or(tag: JavaHashMap<String, Tag>, key: str, fallback: f32) -> f32 {
@@ -8078,12 +8114,13 @@ pub fn armor_share(damage: f32, armor: f32, toughness: f32) -> f32 {
 
 // The item of the stack `stack`, empty for none, as `ItemStack.isSameItem` compares them.
 fn held_item(stack: Tag?) -> String {
-    let held = stack.copy() else return String()
+    let held = stack else return String()
+    return item_name(held)
+}
+
+fn item_name(held: Tag) -> String {
     let Tag.Compound(m) = held else return String()
-    if not m.contains("id") {
-        return String()
-    }
-    let Tag.Str(id) = m["id"] else return String()
+    let Tag.Str(id) = m.find("id") else return String()
     return id.copy()
 }
 
@@ -8092,8 +8129,9 @@ fn held_item(stack: Tag?) -> String {
 /// don't set `use_effects`, every item's default, `UseEffects.DEFAULT`, but a spear's, whose
 /// `Item.Properties.spear` turns them off; none where it has no `use_effects`, or is nothing.
 pub fn use_vibrates(stack: Tag?) -> bool {
-    let Tag.Compound(m) = stack.copy() ?? Tag.End else return false
-    let item = held_item(some(Tag.Compound(m.copy())))
+    let held = stack else return false
+    let Tag.Compound(m) = held else return false
+    let item = item_name(held)
     if item == "" or item == "minecraft:air" {
         return false
     }
@@ -8119,7 +8157,7 @@ pub fn use_vibrates(stack: Tag?) -> bool {
 
 // `getUseDuration` of the stack `stack`: a bow's 72000 (CAL-159); a mob uses nothing else yet.
 fn use_duration(stack: Tag) -> i32 {
-    let item = held_item(some(stack.copy()))
+    let item = item_name(stack)
     if item == "minecraft:bow" or item == "minecraft:crossbow" or item == "minecraft:trident" {
         return 72000
     }
@@ -8279,13 +8317,15 @@ pub fn any_worn_enchanted<W: Wearing>(worn: List<Tag?>, items: W) -> bool {
 
 /// Whether two equipment slot lists hold identical stacks in every slot (CAL-1437).
 pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
-    let n = if a.len() > b.len() { a.len() } else { b.len() }
-    for slot in 0..n {
-        let sa: Tag? = if slot < a.len() { a[slot].copy() } else { none }
-        let sb: Tag? = if slot < b.len() { b[slot].copy() } else { none }
-        if not same_stack(sa, sb) {
-            return false
-        }
+    let common = a.len().min(b.len())
+    for slot in 0..common {
+        if not same_stack(a[slot], b[slot]) { return false }
+    }
+    for slot in common..a.len() {
+        if not same_stack(a[slot], none) { return false }
+    }
+    for slot in common..b.len() {
+        if not same_stack(none, b[slot]) { return false }
     }
     return true
 }

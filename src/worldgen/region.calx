@@ -683,6 +683,7 @@ impl RegionChunk {
         for _ in 0..count {
             saved_biomes.push(none)
         }
+        var values = List<u32>()
         // From the last saved back, so the first found at a height is the one that's kept.
         while let popped = sections.pop() {
             var section = popped
@@ -696,8 +697,19 @@ impl RegionChunk {
             let blocks = section.blocks.take() else continue
             placed[usize.wrap(i)] = true
             let base = usize.wrap(i) * 4096
-            for k in 0..4096usize {
-                states[base + k] = u16.wrap(blocks.get_at(k))
+            if blocks.bits() == 0 {
+                // Only the fill state can be skipped. Cave air and void air keep their IDs.
+                let state = u16.wrap(blocks.get_at(4095))
+                if state != u16.wrap(facts.ids.air_state) {
+                    for k in 0..4096usize {
+                        states[base + k] = state
+                    }
+                }
+            } else {
+                blocks.values_into(mut values)
+                for k in 0..4096usize {
+                    states[base + k] = u16.wrap(values[k])
+                }
             }
         }
         var marked = List<List<u16>>()

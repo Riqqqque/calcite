@@ -358,16 +358,12 @@ impl TicketStorage {
         var has_loading = false
         var old_simulation = NO_TICKET
         var old_loading = NO_TICKET
-        if not self.tickets.contains(chunk) {
-            var fresh = List<Ticket>()
-            fresh.push(ticket)
-            self.tickets.insert(chunk, fresh)
-        } else {
-            let n = self.tickets[chunk].len()
+        if let existing = mut self.tickets.find(chunk) {
+            let n = existing.len()
             for i in 0..n {
-                let t = self.tickets[chunk][i]
+                let t = existing[i]
                 if t.kind == ticket.kind and t.level == ticket.level {
-                    self.tickets[chunk][i].ticks_left = t.kind.timeout()
+                    existing[i].ticks_left = t.kind.timeout()
                     self.dirty = true
                     return false
                 }
@@ -380,7 +376,11 @@ impl TicketStorage {
                     has_loading = true
                 }
             }
-            self.tickets[chunk].push(ticket)
+            existing.push(ticket)
+        } else {
+            var fresh = List<Ticket>()
+            fresh.push(ticket)
+            self.tickets.insert(chunk, fresh)
         }
         if ticket.kind.has_timeout() {
             self.timed += 1

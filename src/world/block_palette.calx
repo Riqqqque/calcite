@@ -8,6 +8,49 @@ import std.palette.{Packed, PalettedContainer, Strategy}
 
 const ENTRIES: usize = 4096
 
+/// Rows of 16 blocks along X containing just one common state. Each
+/// four-bit word already describes a whole row, so no unpacking is needed.
+pub struct UniformRows {
+    pub state: u32 = 0u32
+    rows: [u64; 4] = [0u64; 4]
+}
+
+impl UniformRows {
+    fn from(packed: Packed) -> UniformRows {
+        let words = packed.data else return UniformRows()
+        if words.len() != 256usize or packed.palette.is_empty() or packed.palette.len() > 16usize {
+            return UniformRows()
+        }
+        var most = 0usize
+        var count: [u32; 16] = [0u32; 16]
+        for word in words {
+            let index = u64.wrap(word) & 15u64
+            if u64.wrap(word) == index * 0x1111111111111111u64 {
+                let p = usize.wrap(index)
+                count[p] += 1u32
+                if count[p] > count[most] { most = p }
+            }
+        }
+        if count[most] == 0u32 or most >= packed.palette.len() { return UniformRows() }
+        var out = UniformRows { state: packed.palette[most] }
+        let repeated = u64(most) * 0x1111111111111111u64
+        for i in 0..256usize {
+            if u64.wrap(words[i]) == repeated {
+                out.rows[i >> 6] |= 1u64 << (i & 63usize)
+            }
+        }
+        return out
+    }
+
+    pub fn has(self, y: i32, z: i32) -> bool {
+        return (self.rows[usize.wrap(y >> 2)] & (1u64 << u64.wrap(((y & 3) << 4) | z))) != 0u64
+    }
+
+    pub fn forget(mut self, y: i32, z: i32) {
+        self.rows[usize.wrap(y >> 2)] &= ~(1u64 << u64.wrap(((y & 3) << 4) | z))
+    }
+}
+
 fn sub4_bits_for(count: usize) -> u8 {
     if count <= 2 {
         return 1u8
@@ -309,6 +352,12 @@ impl BlockContainer {
     }
 
     pub fn from_paletted(states: own PalettedContainer, strategy: Strategy) -> BlockContainer {
+        var rows = UniformRows()
+        return BlockContainer.from_section(states, strategy, mut rows)
+    }
+
+    pub fn from_section(states: own PalettedContainer, strategy: Strategy, rows: mut UniformRows) -> BlockContainer {
+        rows = UniformRows()
         let bits0 = states.bits()
         if bits0 == 0 {
             return BlockContainer.Single { value: states.get_at(0), strategy: strategy }
@@ -321,6 +370,7 @@ impl BlockContainer {
         if pal_len == 1usize {
             return BlockContainer.Single { value: packed.palette[0], strategy: strategy }
         }
+        rows = UniformRows.from(packed)
         if pal_len < 2usize or pal_len > 8usize {
             return BlockContainer.Full(Box(states))
         }

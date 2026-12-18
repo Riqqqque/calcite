@@ -21,9 +21,11 @@ import std.thread.{Task}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.regions.{read_root}
 import world.chunk.{BlockStates, Chunk}
-import worldgen.generator.{GenSetup, Worker, parked_data, started_data}
+import worldgen.generator.{GenSetup, Parked, ParkedBatch, Worker, decorated_chunk_with_lut, decorated_parts, parked_data, started_data}
 import worldgen.references.{chunk_key}
+import worldgen.region.{RegionChunk}
 import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+import worldgen.terrain.{air_filled}
 
 const SEED: i64 = 20261103
 const PARKED_AT: i32 = 1
@@ -145,6 +147,79 @@ fn written_and_read(format: ChunkFormat, data: own ChunkData) -> ChunkData {
     return ChunkData.parse(format, -4, 24, fields, mut lines)! ?? panic("a parked chunk has no status")
 }
 
+// Exercise both kinds of four-bit overflow, then reuse the same states in a different order.
+// A 256-entry palette needs index 255, which the lookup table reserves for an unseen state.
+fn parked_palettes(setup: GenSetup, format: ChunkFormat, table: BlockStates) {
+    let facts = setup.block_facts()!
+    let sizes: [usize; 7] = [16, 17, 16, 255, 256, 257, 16]
+    var batch = ParkedBatch.new(sizes.len())
+    for i in 0..sizes.len() {
+        let size = sizes[i]
+        var filled = air_filled(0, 16)
+        for j in 0..4096usize {
+            let value = if i == 1 { j >> 4 } else { j }
+            filled.states[j] = u16.wrap((value + i) % size)
+        }
+        let p = Parked { x: 0, z: 0, made: RegionChunk.of(facts, filled), biomes: [0; 64], structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: true }
+        let single = parked_data(format, table, p)
+        let packed = batch.data(format, table, p)
+        let restored = RegionChunk.saved(facts, packed.copy(), 0, 16)
+        assert(restored.filled.states == p.made.filled.states, "block values changed for {size} states")
+        if let blocks = packed.sections[0].blocks {
+            assert(blocks.bits() == single.sections[0].blocks!.bits(), "palette width changed for {size} states")
+            for j in 0..4096usize {
+                assert(blocks.get_at(j) == u32(p.made.filled.states[j]))
+            }
+        } else {
+            panic("missing parked section")
+        }
+        var expected = List<u8>()
+        var actual = List<u8>()
+        single.write_bytes(format, mut expected)!
+        packed.write_bytes(format, mut actual)!
+        assert(actual == expected, "parked bytes changed for {size} states")
+        var lut: List<u8> = [255u8; 65536]
+        let (chunk, _) = decorated_chunk_with_lut(table, p.copy(), mut lut)
+        let snapshot = chunk.into_shared()
+        let reused = ParkedBatch.from_snapshot(format, p, snapshot.value)
+        actual.clear()
+        reused.write_bytes(format, mut actual)!
+        assert(actual == expected, "snapshot changed parked bytes for {size} states")
+
+        // The parked save, read back, may carry new structure references next time.
+        var again = p.copy()
+        again.made = restored
+        var changed = JavaHashMap<String, Tag>()
+        changed.insert("new", Tag.Int(3))
+        again.structures = Tag.Compound(changed)
+        expected.clear()
+        actual.clear()
+        parked_data(format, table, again).write_bytes(format, mut expected)!
+        ParkedBatch.from_snapshot(format, again, snapshot.value).write_bytes(format, mut actual)!
+        assert(actual == expected, "renewal reused old references for {size} states")
+    }
+
+    // The section between the two palettes has no solid blocks. Its IDs still matter.
+    var filled = air_filled(-16, 80)
+    for k in 0..4096usize {
+        filled.states[k] = u16.wrap(k % 257)
+        filled.states[4096 + k] = u16.wrap(facts.ids.void_air_state)
+        filled.states[8192 + k] = u16.wrap(k % 15)
+        filled.states[16384 + k] = 1u16
+    }
+    let p = Parked { x: -1, z: 3, made: RegionChunk.of(facts, filled), biomes: [0; 320], structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: true }
+    var data = batch.data(format, table, p)
+    // Last section at a given height wins, and sections outside the build height are ignored.
+    var older = data.sections[4].copy()
+    older.y = 1
+    data.sections.insert(0, older)
+    var above = data.sections[0].copy()
+    above.y = 4
+    data.sections.push(above)
+    let read = RegionChunk.saved(facts, data, -16, 80)
+    assert(read.filled.states == p.made.filled.states, "mixed section reload changed state IDs")
+}
+
 struct CarryTask {
     zip: Data
     setup: GenSetup
@@ -173,6 +248,7 @@ pub fn main() {
     let format = ChunkFormat.new(loaded.registries)!
     var w = Worker.new(zip.copy(), setup.copy())!
     let gen_table = w.table()
+    parked_palettes(setup, format, gen_table)
     let nothing = Map<i64, ChunkData>()
     let none_full = Map<i64, Tag>()
 
@@ -250,6 +326,7 @@ fn carry_on(zip: Data, setup: GenSetup, format: ChunkFormat, gen_table: BlockSta
         }
         var own_terrain = Map<i64, bool>()
         var parked = s.parked()
+        var batch = ParkedBatch.new(parked.len())
         while let p = parked.pop() {
             let key = chunk_key(p.x, p.z)
             if p.decorated {
@@ -258,7 +335,20 @@ fn carry_on(zip: Data, setup: GenSetup, format: ChunkFormat, gen_table: BlockSta
                 own_terrain.insert(key, true)
             }
             carried.read_back.insert(key, true)
-            disk.insert(key, written_and_read(format, parked_data(format, gen_table, p)))
+            let data = if restart { parked_data(format, gen_table, p) } else { batch.data(format, gen_table, p) }
+            if p.decorated and decorated <= 3 {
+                // The temporary save-only conversion must match the live chunk byte for byte.
+                let (_, _, held) = decorated_parts(format, gen_table, p)
+                var live = held
+                live.status = data.status
+                live.preserve_biome_palette = true
+                var expected = List<u8>()
+                var actual = List<u8>()
+                live.write_bytes(format, mut expected)!
+                data.copy().write_bytes(format, mut actual)!
+                assert(expected == actual)
+            }
+            disk.insert(key, written_and_read(format, data))
         }
         var fresh = if restart { scheduler_for(zip.copy(), setup.copy())! } else { s.renewed() }
         fresh.own_terrain = own_terrain

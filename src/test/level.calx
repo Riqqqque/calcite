@@ -41,7 +41,7 @@ import world.block_entity_ticks.{HeartState}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.collision.{Aabb}
-import world.movement.{MovementStates, Mover}
+import world.movement.{MovementStates, Mover, swept}
 import world.level_writer.{UPDATE_ALL, UPDATE_NEIGHBORS}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.light.{LightStates, SkySources}
@@ -1160,6 +1160,60 @@ fn journal_snapshots_budgeted_and_full() {
     check(not level.has_journal_dirty(), "has_journal_dirty should be false after full drain")
     check_int(i64.wrap(level.journal_snapshots().len()), 0, "queue is empty after full drain")
     println("ok journal_snapshots_budgeted_and_full")
+}
+
+// Check availability with and without a cached column at several heights.
+fn check_loaded(level: Level, pos: ChunkPos) {
+    let x = pos.x * 16
+    let z = pos.z * 16
+    for y in [-1000, -60, 4, 1000] {
+        let present = level.state_here(x, y, z) != none
+        check(level.loaded_at(x, y, z) == present, "holder presence must match the block read")
+        level.clear_reads()
+        let peek = level.peek_chunk(pos) and present
+        level.clear_reads()
+        check(level.peek_loaded(pos.x, pos.z, y) == peek, "collision peek must match the cached chunk")
+        level.clear_reads()
+        let now = level.chunk_now(pos) and present
+        level.clear_reads()
+        check(level.now_at(x, y, z) == now, "getChunkNow must match the immediate chunk read")
+        level.clear_reads()
+    }
+}
+
+fn loaded_bodies() {
+    var level = spawned(LightStates.new())
+    for pos in [at(-1, -1), at(-2, 1), at(0, 0), at(100, -100)] {
+        check_loaded(level, pos)
+        level.cache_chunk_for_reads(pos.pack())
+        check_loaded(level, pos)
+    }
+    check(level.set_block(5, -60, 5, STONE, UPDATE_ALL), "could not make a live column")
+    check(level.swept_floor(5, -59, 5) == some(STONE), "a live floor under air")
+    check(level.swept_floor(5, -60, 5) == none, "the feet must be in air")
+    check_loaded(level, at(0, 0))
+    level.cache_chunk_for_reads(at(0, 0).pack())
+    check_loaded(level, at(0, 0))
+    let pending_pos = at(-100, -200)
+    level.load_now(pending_pos)
+    check_loaded(level, pending_pos)
+    check(not level.peek_loaded(pending_pos.x, pending_pos.z, 0), "a pending column should be missing")
+    _ = hand_back(mut level, pending_pos, 1)
+    check(level.full(pending_pos), "the pending chunk did not load")
+    let waiting = level.reads_waiting()
+    check(level.loaded_at(pending_pos.x * 16, 0, pending_pos.z * 16), "the holder must see the new chunk")
+    check(not level.peek_loaded(pending_pos.x, pending_pos.z, 0), "the cache must remember the earlier miss")
+    check(not level.now_at(pending_pos.x * 16, 0, pending_pos.z * 16), "getChunkNow must also remember the miss")
+    check(level.swept_floor(pending_pos.x * 16 + 8, -60, pending_pos.z * 16 + 8) == none, "a cached miss hides a floor too")
+    check(level.reads_waiting() == waiting, "availability checks added a ticket")
+    let aside = level.reads_aside(true)
+    check(level.peek_loaded(pending_pos.x, pending_pos.z, 0) and level.now_at(pending_pos.x * 16, 0, pending_pos.z * 16), "a query with the cache set aside must see the chunk")
+    _ = level.reads_aside(aside)
+    check(not level.peek_loaded(pending_pos.x, pending_pos.z, 0), "an uncached read replaced the cached miss")
+    level.clear_reads()
+    check(level.peek_loaded(pending_pos.x, pending_pos.z, 0), "the newly loaded chunk should now be visible")
+    check(level.swept_floor(pending_pos.x * 16 + 8, -60, pending_pos.z * 16 + 8) == some(flat_blocks().grass_block), "a cleared miss exposes the floor")
+    println("ok loaded_bodies")
 }
 
 // Chunks changed in play are saved (CAL-145): a block set in a flat chunk makes it unsaved, and
@@ -3272,6 +3326,7 @@ fn unknown_reads() {
     let regs = builtin_registries()
     let f = Facts.new(regs[5], regs[2], BlockStates.new([1], [1], 1))!
     let m = MovementStates.new(f)
+    sweep_across_boundary(f, m)
     let box = Aabb.of(15.25, -59.75, 15.25, 15.5, -59.5, 15.5)
     _ = m.colliders(f, level, box, Mover { y: box.min_y, fall: 0.0 })
     _ = level.spawn_state(16, -60, 16)
@@ -3288,6 +3343,29 @@ fn unknown_reads() {
     level.tick_tickets()
     check(unknown_at(level, 0, 0) == "", "the ticket didn't run out at the second purge")
     println("ok unknown_reads")
+}
+
+// Stone at the first column of the next chunk stops the same sweep on a cold
+// read and on a hit in both the four-slot and mob tick caches.
+fn sweep_across_boundary(f: Facts, m: MovementStates) {
+    var level = Level.new(3, 3)
+    level.set_bounds(-16, 32, 0)
+    var chunk = Chunk.of_with_empty(-16, [none, none], [0u32, 0u32], f.table)
+    _ = chunk.set_block(f.table, 0, 1, 7, STONE)
+    level.ground(FlatChunk.of(chunk))
+    level.load_spawn(at(0, 0))
+    level.clear_reads()
+    let box = Aabb.of(15.375, 1.25, 7.375, 15.625, 1.5, 7.625)
+    let mover = Mover { y: 1.25, fall: 0.0 }
+    let area = swept(box, 0.75, 0.0, 0.0)
+    assert(not level.swept_interior(14, 0, 6, 17, 2, 8))
+    let cold = m.collide_move_direct(f, level, box, area, 0.75, 0.0, 0.0, mover)
+    assert(cold == (0.375, 0.0, 0.0))
+    assert(level.peek_chunk(at(0, 0)) and level.peek_chunk(at(1, 0)))
+    level.cache_chunk_for_reads(at(1, 0).pack())
+    assert(level.swept_interior(14, 0, 6, 17, 2, 8))
+    let warm = m.collide_move_direct(f, level, box, area, 0.75, 0.0, 0.0, mover)
+    assert(cold == warm)
 }
 
 // A chunk read on the server's thread for `FULL` that isn't full has `UNKNOWN`'s ticket whatever
@@ -3592,6 +3670,23 @@ fn load_proto_keeps_real_starts() {
     check(level.proto_read(start_chunk, [], Proto { started: true, starts: some(starts_tag) }, []), "load_proto bypassed real proto read with a blank Proto")
     let found = level.structure_starts_at(4, 64, 4)
     check(found.len() == 1 and found[0].structure == "minecraft:fortress" and found[0].piece, "structure_starts_at missed real start in proto chunk")
+    let above = level.structure_starts_at(4, 129, 4)
+    check(above.len() == 1 and not above[0].piece and above[0].max_y == 128, "the piece test must use each query's position")
+    _ = hand_back(mut level, wing, 1)
+    check(level.full(wing), "mining needs the full wing")
+    var keys: List<i64> = [wing.pack()]
+    var view = level.mining_level(keys, [])
+    let from_view = view.structure_starts_at(4, 64, 4)
+    check(from_view.len() == 1 and from_view[0].piece, "mining missed the held proto outside the full chunks")
+    check(not level.mining_reads(mut view, mut keys), "mining asked again for a held start")
+    check(level.forget_proto(start_key), "the holder lost its proto")
+    level.load_proto(start_chunk, 44, false)
+    check(level.proto_read(start_chunk, [], Proto {}, []), "missing EMPTY response")
+    check(level.reached(start_chunk, 44, false) and not level.reached(start_chunk, 44, true), "EMPTY is not STRUCTURE_STARTS")
+    level.load_proto(start_chunk, 44, true)
+    check(level.proto_read(start_chunk, [], Proto { started: true, fresh: true }, []), "missing generated response")
+    check(level.reached(start_chunk, 44, true), "a generated chunk may have no starts")
+    check(level.structure_starts_at(4, 64, 4).is_empty(), "the old fortress survived a new proto")
     println("ok load_proto_keeps_real_starts")
 }
 
@@ -3680,6 +3775,7 @@ pub fn main() {
     journal_snapshots_budgeted_and_full()
     rest_marks()
     rest_structures()
+    loaded_bodies()
     changed_saved()
     not_saved_bounded()
     light_marks_beside()

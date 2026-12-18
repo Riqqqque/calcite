@@ -752,6 +752,17 @@ impl Environment {
         }
     }
 
+    /// Whether any biome in this level supplies a layer for the attribute.
+    pub fn any_biome_sets(self, at: usize, biomes: List<Tag>) -> bool {
+        for biome in biomes {
+            let Tag.Compound(fields) = biome else continue
+            if fields.contains(self.samplers[at].name) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Whether anything sets the attribute at `at` in the level, its dimension type, a timeline or
     /// the weather, so that a tri-state's isn't `DEFAULT` (CAL-380).
     pub fn layered(self, at: usize) -> bool {

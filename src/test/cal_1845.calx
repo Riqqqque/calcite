@@ -32,9 +32,10 @@ import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import world.chunk.{BlockStates}
 import world.entity_facts.{AMBIENT, CREATURE, MONSTER, WATER_AMBIENT}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
-import world.natural.{MobSettings, Mobs, SpawnPlayerIndex, Spawner, StructureSpawns, nearest_player_spawn, spawners_of, structure_mobs, structure_spawns_of}
+import world.natural.{MobSettings, Mobs, SpawnPlace, SpawnPlayerIndex, Spawner, StructureSpawns, nearest_player_spawn, spawners_of, structure_mobs, structure_spawns_of}
 import world.pos.{ChunkPos}
 import world.spawners.{SpawnerPlayer}
+import worldgen.providers.{IntProvider}
 
 const TEST_DIR: str = "build/test_cal_1845"
 
@@ -574,10 +575,104 @@ fn test_player_index_parity_and_edge_cases() {
     println("ok player_index_parity_and_edge_cases")
 }
 
+fn pack_place(players: List<SpawnerPlayer>) -> SpawnPlace {
+    return SpawnPlace {
+        min_y: -64,
+        sea_level: 63,
+        seed: 42,
+        peaceful: false,
+        thundering: false,
+        sky_darken: 0,
+        min_x: -29999984.0,
+        max_x: 29999984.0,
+        min_z: -29999984.0,
+        max_z: 29999984.0,
+        respawn: none,
+        players: players.copy(),
+        player_index: some(SpawnPlayerIndex.build(players)),
+        light_test: IntProvider.Constant(0),
+        block_light_limit: 0,
+        slime_chances: [],
+    }
+}
+
+fn test_pack_distance() {
+    var players = List<SpawnerPlayer>()
+    players.push(p_at(0.0, 200.0, 0.0, false, false))
+    players.push(p_at(40.0, 200.0, 0.0, false, true))
+    players.push(p_at(0.0, 175.0, 0.0, true, true))
+    for i in 1..10 {
+        players.push(p_at(f64(i * 200), 200.0, 0.0, false, true))
+    }
+    let place = pack_place(players)
+    let idx = place.player_index!.copy()
+    let near = idx.hint_for_player(0)
+    let other = idx.hint_for_player(1)
+    for sign in [-1.0, 1.0] {
+        var hint = other
+        var edge = place.pack_range(200.0 + sign * 24.0, MONSTER)
+        check(place.pack_distance(mut edge, 0.0, 0.0, mut hint) == none, "the hint cannot hide a player exactly 24 blocks away")
+        hint = other
+        var clear = place.pack_range(200.0 + sign * 25.0, WATER_AMBIENT)
+        check(place.pack_distance(mut clear, 0.0, 0.0, mut hint) == some(2225.0), "in-range hint suffices above or below the player bounds")
+        check(idx.nearest_spawn(0.0, 200.0 + sign * 25.0, 0.0, mut hint) == some(625.0), "the exact lookup must still return the nearest")
+        hint = idx.hint_for_player(3)
+        check(place.pack_distance(mut clear, 0.0, 0.0, mut hint) == some(625.0), "out-of-range hint must fall back to the nearer player")
+        hint = 999
+        check(place.pack_distance(mut clear, 0.0, 0.0, mut hint) == some(625.0), "invalid hint must fall back to an exact query")
+        for (category, radius) in [(WATER_AMBIENT, 64.0), (MONSTER, 128.0)] {
+            hint = near
+            let y = 200.0 + sign * radius
+            var at = place.pack_range(y, category)
+            check(place.pack_distance(mut at, 0.0, 0.0, mut hint) == some(radius * radius), "exact despawn boundary must be included")
+            var past = place.pack_range(y + sign * 0.001, category)
+            check(place.pack_distance(mut past, 0.0, 0.0, mut hint) == some(f64.INFINITY), "pack beyond the category range was not recognized")
+        }
+    }
+
+    // The hint and safe radius both persist across steps of a pack. An
+    // upper bound is enough only if it makes the same two decisions.
+    var rng = LegacyRandom.new(184511i64)
+    for (category, limit) in [(WATER_AMBIENT, 4096.0), (MONSTER, 16384.0)] {
+        for _ in 0..200 {
+            let y = 200.0 + f64(rng.next_int_below(301) - 150)
+            var pack = place.pack_range(y, category)
+            var hint = near
+            var x = f64(rng.next_int_below(180) - 70) + 0.5
+            var z = f64(rng.next_int_below(180) - 90) + 0.5
+            for _ in 0..12 {
+                x += f64(rng.next_int_below(6) - rng.next_int_below(6))
+                z += f64(rng.next_int_below(6) - rng.next_int_below(6))
+                let bound = place.pack_distance(mut pack, x, z, mut hint)
+                if let (_, exact) = nearest_player_spawn(players, x, y, z) {
+                    let d = bound else panic("valid pack was dropped")
+                    check(d >= exact and (d > limit) == (exact > limit), "pack changed the category distance decision")
+                } else {
+                    check(bound == none, "pack was too close to a player")
+                }
+            }
+        }
+    }
+
+    var h = 0usize
+    let empty = pack_place([])
+    var empty_range = empty.pack_range(500.0, MONSTER)
+    check(empty.pack_distance(mut empty_range, 0.0, 0.0, mut h) == none, "an empty index must reject the pack")
+    players.push(p_at(1.0e12, 200.0, 0.0, false, true))
+    var fallback = pack_place(players)
+    var linear = fallback.pack_range(500.0, MONSTER)
+    check(fallback.pack_distance(mut linear, 0.0, 0.0, mut h) == some(90000.0), "linear fallback must still query the players")
+    fallback.player_index = none
+    var direct = fallback.pack_range(500.0, MONSTER)
+    check(fallback.pack_distance(mut direct, 0.0, 0.0, mut h) == some(90000.0), "unindexed fallback must still query the players")
+    println("ok pack_distance")
+}
+
 pub fn main() {
     test_unloaded_edge_skips_non_overriding_load()
     test_unloaded_edge_overriding_and_short_circuit()
     test_fortress_precedence_and_chunk_reads_parity()
     test_player_index_parity_and_edge_cases()
+    test_pack_distance()
     println("ok")
 }

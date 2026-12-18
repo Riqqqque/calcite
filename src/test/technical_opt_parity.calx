@@ -19,6 +19,7 @@ import world.item_tracker.{Sent, Tracker}
 import world.living.{Shown}
 import world.minecart.{Minecart}
 import world.pos.{BlockPos}
+import world.stats.{PlayerStats}
 import worldgen.facts.{Facts, NEIGH_DIODE, NEIGH_WIRE}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
 
@@ -837,7 +838,22 @@ fn fast_tick_mob_terrain_parity(v: Vanilla, rsa: RsaKey) {
     println("ok fast_tick_mob_terrain_parity")
 }
 
+fn repeated_custom_stats() {
+    var plain = PlayerStats { scoring: true }
+    var keyed = PlayerStats { scoring: true }
+    for by in [1, 100, 2147483647, -15, 0] {
+        plain.award_custom("play_time", by)
+        keyed.award_custom_key("play_time", "minecraft.custom:minecraft.play_time", by)
+        assert(keyed.value_key("minecraft.custom:minecraft.play_time") == plain.value_key("minecraft.custom:minecraft.play_time"))
+    }
+    assert(plain.take_scored() == keyed.take_scored())
+    let changed = keyed.take_dirty()
+    assert(changed.len() == 1 and changed[0].count == 2147483632)
+    assert(keyed.take_dirty().is_empty())
+}
+
 pub fn main() {
+    repeated_custom_stats()
     slots_signal_parity()
     println("ok slots_signal_parity")
     body_record_move_parity()

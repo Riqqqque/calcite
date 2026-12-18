@@ -1366,18 +1366,18 @@ pub fn stack_modifiers<W: Wearing>(stack: Tag, slot: usize, items: W) -> List<(u
 pub fn equip<W: Wearing>(attributes: mut Attributes, worn: mut List<Tag?>, now: List<Tag?>, items: W) -> bool {
     var changed = List<usize>()
     for slot in 0..worn.len() {
-        if same_stack(worn[slot].copy(), now[slot].copy()) {
+        if same_stack(worn[slot], now[slot]) {
             continue
         }
         changed.push(slot)
-        if let previous = worn[slot].copy() {
+        if let previous = worn[slot] {
             for (a, m) in stack_modifiers(previous, slot, items) {
                 attributes.take_off(a, m.id)
             }
         }
     }
     for slot in changed {
-        let current = now[slot].copy() else continue
+        let current = now[slot] else continue
         if broken(current, items) {
             continue
         }
@@ -1385,7 +1385,7 @@ pub fn equip<W: Wearing>(attributes: mut Attributes, worn: mut List<Tag?>, now: 
             attributes.replace(a, m)
         }
     }
-    let swapped = changed.len() >= 2 and changed[0] == 0 and changed[1] == 1 and same_stack(now[0].copy(), worn[1].copy()) and same_stack(now[1].copy(), worn[0].copy())
+    let swapped = changed.len() >= 2 and changed[0] == 0 and changed[1] == 1 and same_stack(now[0], worn[1]) and same_stack(now[1], worn[0])
     for slot in changed {
         worn[slot] = now[slot].copy()
     }

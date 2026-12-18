@@ -48,7 +48,7 @@ impl BedRule {
             out.can_set_spawn = rule_named(m["can_set_spawn"])
         }
         out.destroy_on_use = m.contains("destroy_on_use") and flag(m["destroy_on_use"])
-        out.destroy_on_leave = m.contains("destroy_on_leave") and flag(m["destroy_on_leave"])
+        out.destroy_on_leave = BedRule.destroyed_on_leave(tag, straw)
         if m.contains("error_message") {
             out.error_message = match Component.from_nbt(m["error_message"].copy()) {
                 ok(c) => some(c),
@@ -56,6 +56,14 @@ impl BedRule {
             }
         }
         return out
+    }
+
+    /// A waking mob only needs this flag. The default straw rule destroys
+    /// the bed, but an explicit rule that omits the flag leaves it in place.
+    pub fn destroyed_on_leave(tag: Tag, straw: bool) -> bool {
+        let Tag.Compound(m) = tag else return straw
+        let value = m.find("destroy_on_leave") else return false
+        return flag(value)
     }
 
     /// `canSleep` in a level that's dark outside or not, `isDarkOutside`.

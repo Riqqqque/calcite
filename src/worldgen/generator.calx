@@ -2533,7 +2533,7 @@ impl Worker {
         let Tag.Compound(starts) = starts_tag else return structures.copy()
         var rebuilt = JavaHashMap<String, Tag>()
         for (key, start) in starts {
-            var kept = start.copy()
+            var kept: Tag? = none
             if let Tag.Compound(s) = start {
                 // Each valid one by its own `id` (26.3), or by the map `key` when `id` is omitted (26.4).
                 var own_id: String? = none
@@ -2548,12 +2548,10 @@ impl Worker {
                 }
                 if let named = own_id {
                     var quiet = List<Entry>()
-                    if let again = reloaded_start(named, start.copy(), pos, mut self, mut quiet) {
-                        kept = again
-                    }
+                    kept = reloaded_start(named, start, pos, mut self, mut quiet)
                 }
             }
-            rebuilt.insert(key.copy(), kept)
+            rebuilt.insert(key.copy(), kept ?? start.copy())
         }
         var out = m.copy()
         out.insert(String("starts"), Tag.Compound(rebuilt))
@@ -2751,6 +2749,32 @@ pub struct Parked {
     pub blending: Blending? = none
 }
 
+/// Reuses the four-bit palette lookup across one batch of parked chunks.
+/// Keep the table private since the packer uses its entries as unchecked indices.
+pub struct ParkedBatch {
+    lut: List<u8>
+}
+
+impl ParkedBatch {
+    pub fn new(count: usize) -> ParkedBatch {
+        var lut = List<u8>()
+        if count > 1 {
+            lut = [255u8; 65536]
+        }
+        return ParkedBatch { lut: lut }
+    }
+
+    pub fn data(mut self, format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkData {
+        return parked_data_with_lut(format, table, p, mut self.lut)
+    }
+
+    /// The holder's sections and final heightmaps are immutable until a decoration touches
+    /// this chunk. References, entries, ticks and worldgen heights still come from this park.
+    pub fn from_snapshot(format: ChunkFormat, p: Parked, snapshot: Chunk) -> ChunkData {
+        return parked_parts(format, p, snapshot)
+    }
+}
+
 /// The parked chunk `p` as `SerializableChunkData.copyOf` saves a `ProtoChunk` (CAL-114): at
 /// `minecraft:features` where it's decorated, else at `minecraft:terrain`, unlit, its sections
 /// with their blocks and biomes; its heightmaps, the final ones, which vanilla's keeps from its
@@ -2758,13 +2782,24 @@ pub struct Parked {
 /// back as they were; its block entities as `part_way_block_entities` gives them, its ticks, its
 /// blocks to update, its structures and its entities.
 pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkData {
+    var lut = List<u8>()
+    return parked_data_with_lut(format, table, p, mut lut)
+}
+
+fn parked_data_with_lut(format: ChunkFormat, table: BlockStates, p: Parked, lut: mut List<u8>) -> ChunkData {
+    // The save takes sections and heightmaps. No tick or spawn query sees this chunk.
+    let chunk = to_chunk_with_lut(table, p.made, p.biomes, false, mut lut, save_only: true)
+    return parked_parts(format, p, chunk)
+}
+
+fn parked_parts(format: ChunkFormat, p: Parked, chunk: Chunk) -> ChunkData {
     let min_y = p.made.filled.min_y
     let height = p.made.filled.height
     let surface = packed_heights(p.made.filled.world_surface, min_y, height)
     let floor = packed_heights(p.made.filled.ocean_floor, min_y, height)
     var rest = rest_with(p.made, p.made.part_way_block_entities(), p.structures.copy())
     rest.blending = p.blending.copy()
-    var data = ChunkData.generated(format, ChunkPos { x: p.x, z: p.z }, to_chunk(table, p.made, p.biomes, false), rest)
+    var data = ChunkData.generated(format, ChunkPos { x: p.x, z: p.z }, chunk, rest)
     data.status = format.part_way_status(p.decorated)
     data.preserve_biome_palette = true
     data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
@@ -3034,11 +3069,11 @@ fn to_chunk(table: BlockStates, made: RegionChunk, biomes: List<i32>, cache_disk
     return to_chunk_with_lut(table, made, biomes, cache_disk, mut empty_lut)
 }
 
-fn to_chunk_with_lut(table: BlockStates, made: RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
+fn to_chunk_with_lut(table: BlockStates, made: RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>, save_only: bool = false) -> Chunk {
     // Parked and initialize-light chunks can still participate in decoration.
     // Finish goes straight to the pool and needs only the upscaled biomes.
     let edited = made.filled.provider_biomes.copy()
-    var chunk = to_chunk_view(table, made.filled, made.non_air, made.upscaled_biomes, biomes, cache_disk, mut lut)
+    var chunk = to_chunk_view(table, made.filled, made.non_air, made.upscaled_biomes, biomes, cache_disk, mut lut, save_only)
     made.copy_provider_heights(mut chunk)
     if let quarts = edited {
         var sections = List<PalettedContainer>()
@@ -3059,7 +3094,7 @@ fn to_chunk_with_lut_pool(table: BlockStates, made: own RegionChunk, biomes: Lis
     return chunk
 }
 
-fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: List<BiomeContainer>, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
+fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: List<BiomeContainer>, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>, save_only: bool = false) -> Chunk {
     // The sections above the last the chunk kept are only air.
     let count = usize.wrap(f.height) / 16
     let stored = f.states.len() / 4096
@@ -3206,6 +3241,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
                     }
                     lp.add(w).write(i64.wrap(word))
                 }
+                // Clear every assigned slot even when the next state overflowed the palette.
                 for p in 0..plen {
                     lut_p.add(usize(pal_p.add(p).read())).write(255u8)
                 }
@@ -3422,7 +3458,8 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
                 err(_) => {},
             }
         }
-        let (wide_sec, wide_pk) = pack_section_wide(table, f.states, base, v0, air16, cache_disk, use_lut, mut lut, b, mut row)
+        // Keep the parked save's wide palette path. A byte LUT reserves index 255 as empty.
+        let (wide_sec, wide_pk) = pack_section_wide(table, f.states, base, v0, air16, cache_disk, use_lut and not save_only, mut lut, b, mut row)
         sections.push(some(wide_sec))
         empty_biomes.push(0u32)
         if cache_disk {
@@ -3430,7 +3467,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
             hashes_list.push(hash_u16_section(f.states, base))
         }
     }
-    var chunk = Chunk.of_with_empty(f.min_y, sections, empty_biomes, table)
+    var chunk = Chunk.of_with_empty(f.min_y, sections, empty_biomes, table, not save_only)
     if cache_disk {
         chunk.set_packed(packed_list)
         chunk.set_section_hashes(hashes_list)

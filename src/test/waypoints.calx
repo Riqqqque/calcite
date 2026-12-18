@@ -315,6 +315,10 @@ fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beaco
     }
     assert_exact_told_equal(fast_out, ref_out, label)
     expect(fast.non_block_count() == reference.non_block_count(), "{label}: non_block_count {fast.non_block_count()} != {reference.non_block_count()}")
+    for peer in bs {
+        expect(fast.src_non_block_count(peer.id) == reference.src_non_block_count(peer.id), "{label}: outgoing links of {peer.id}")
+        expect(fast.rcv_non_block_count(peer.id) == reference.rcv_non_block_count(peer.id), "{label}: incoming links of {peer.id}")
+    }
 }
 
 fn run_parity_seek(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, seeker_idx: usize, label: str) {
@@ -335,6 +339,45 @@ fn run_parity_seek(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beaco
     }
     assert_exact_told_equal(fast_out, ref_out, label)
     expect(fast.non_block_count() == reference.non_block_count(), "{label}: non_block_count {fast.non_block_count()} != {reference.non_block_count()}")
+    for peer in bs {
+        expect(fast.src_non_block_count(peer.id) == reference.src_non_block_count(peer.id), "{label}: outgoing links of {peer.id}")
+        expect(fast.rcv_non_block_count(peer.id) == reference.rcv_non_block_count(peer.id), "{label}: incoming links of {peer.id}")
+    }
+}
+
+fn adjacent_source_links_change_together() {
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var bs = List<Beacon>()
+    var actual = List<Told>()
+    var wanted = List<Told>()
+    for x in [0.5, 140.5, 145.5, 560.5, 159.5] {
+        let id = i32.wrap(bs.len()) + 1
+        bs.push(player(id, x, 0.5, 4))
+        fast.add_player(id, bs, true, mut actual)
+        reference.add_player(id, bs, true, mut wanted)
+    }
+    assert_exact_told_equal(actual, wanted, "adjacent source setup")
+    expect(fast.src_non_block_count(1) == 4, "all outgoing links start distant")
+    bs[0] = player(1, 150.5, 25.5, 4)
+    var probe = fast.copy()
+    var batches = List<ToldBatch>()
+    let peers = TestPeers { beacons: bs.copy() }
+    let m = bs[0].copy()
+    expect(probe.update_moved_fast(1, view_of(m), m.uuid, m.style.copy(), m.color, m.transmit, m.receive, false, false, 0, peers, mut batches), "adjacent fast move")
+    expect(batches.len() >= 3, "missing outgoing batches")
+    expect(batches[0].receivers == [2, 3] and batches[0].operation == TRACK, "adjacent links share one block body")
+    expect(batches[1].receivers == [4] and batches[1].operation == UPDATE, "azimuth separates the two block batches")
+    expect(batches[2].receivers == [5] and batches[2].operation == TRACK, "last block keeps its position")
+    run_parity_move(mut fast, mut reference, bs, 0, "two adjacent promotions before a distant link")
+    expect(fast.src_non_block_count(1) == 1, "only the distant link remains")
+    bs[0].x += 1.0
+    run_parity_move(mut fast, mut reference, bs, 0, "next step after promotions")
+    bs[0].view = 12
+    bs[1].view = 2
+    bs[0].x = 32.5
+    bs[0].center_x = 2
+    run_parity_move(mut fast, mut reference, bs, 0, "receiver views differ on the way back")
 }
 
 fn incremental_fast_path_parity_all_transitions() {
@@ -517,6 +560,39 @@ fn incremental_fast_path_parity_all_transitions() {
     reference.break_all(mut br)
     assert_exact_told_equal(bf, br, "break_all parity")
     expect(fast.non_block_count() == 0, "non_block_count zero after break_all")
+}
+
+fn azimuth_packet_boundaries() {
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var bs: List<Beacon> = [player(1, 0.0, 0.0, 7), player(2, 0.0, 400.0, 7)]
+    var init_f = List<Told>()
+    var init_r = List<Told>()
+    fast.add_player(1, [bs[0].copy()], true, mut init_f)
+    reference.add_player(1, [bs[0].copy()], true, mut init_r)
+    fast.add_player(2, bs, true, mut init_f)
+    reference.add_player(2, bs, true, mut init_r)
+    one(init_f, 1, TRACK, 3u8, "first player receives an azimuth")
+    one(init_f, 2, TRACK, 3u8, "second player receives an azimuth")
+    assert_exact_told_equal(init_f, init_r, "initial azimuth links")
+
+    let peers = TestPeers { beacons: bs.copy() }
+    var batches = List<ToldBatch>()
+    let b = bs[1].copy()
+    for x in [f64.NAN, f64.INFINITY, f64.NEG_INFINITY] {
+        var me = view_of(b)
+        me.x = x
+        check(not fast.update_moved_fast(b.id, me, b.uuid, b.style, b.color, b.transmit, b.receive, false, false, 0, peers, mut batches), "nonfinite source falls back")
+        check(not fast.update_player_fast(b.id, me, b.transmit, b.receive, false, false, 0, peers, mut batches), "nonfinite receiver falls back")
+    }
+    check(batches.is_empty(), "declined moves send nothing")
+
+    // At 400 blocks a half-degree turn takes about 3.49 blocks. Cross it, wrap past pi,
+    // then turn through the diagonals and come back to the 332-block cutoff.
+    for (x, z) in [(3.45, 400.0), (3.55, 400.0), (-3.55, 400.0), (-400.0, 400.0), (-400.0, -400.0), (400.0, -400.0), (400.0, 400.0), (0.0, 332.001), (0.0, 332.0)] {
+        bs[1] = player(2, x, z, 7)
+        run_parity_move(mut fast, mut reference, bs, 1, "azimuth movement in both directions")
+    }
 }
 
 fn receiver_reconnect_picks_up_updated_source_icon() {
@@ -857,7 +933,9 @@ pub fn main() {
     receiver_reconnect_picks_up_updated_source_icon()
     source_move_preserves_interleaved_receiver_dispatch_order()
     receiver_mixed_links_transition_matches_baseline()
+    adjacent_source_links_change_together()
     incremental_fast_path_parity_all_transitions()
+    azimuth_packet_boundaries()
     let a = player(1, 0.5, 0.5, 10)
     var b = player(2, 2.5, 0.5, 10)
     check(transmits(a) and receives(a), "a player transmits and receives")
@@ -968,5 +1046,31 @@ pub fn main() {
     mobs.update_waypoint(5, [a.copy(), mob.copy()], true, mut mob_told)
     one(mob_told, 1, TRACK, 1u8, "the player sees the mob a command moved")
     check(mobs.is_source(5) and mobs.is_other(5) and not mobs.is_receiver(5), "a mob's a source only")
+
+    // The passenger list includes indirect riders. The mob must disappear
+    // for its rider while the other player keeps the same link.
+    let other = player(6, 1.5, 0.5, 10)
+    mobs.add_player(6, [a.copy(), other.copy(), mob.copy()], true, mut mob_told)
+    mob_told.clear()
+    mob.riders = [9, 1]
+    mobs.update_waypoint(5, [a.copy(), other.copy(), mob.copy()], true, mut mob_told)
+    one(mob_told, 1, UNTRACK, 0u8, "the rider loses the mount")
+    check(mob_told.len() == 1, "the other receiver keeps its link")
+    mob_told.clear()
+    mob.riders.clear()
+    mobs.update_waypoint(5, [a.copy(), other.copy(), mob.copy()], true, mut mob_told)
+    one(mob_told, 1, TRACK, 1u8, "the rider dismounted")
+    // Isolate the mob guard from the range check. Mark the source
+    // before its first beacon reaches an otherwise complete player graph.
+    var links = Waypoints()
+    let peers = TestPeers { beacons: [a.copy(), other.copy()] }
+    links.add_player(1, [a.copy()], true, mut mob_told)
+    links.add_player(6, peers.beacons, true, mut mob_told)
+    var batches = List<ToldBatch>()
+    check(links.update_player_fast(1, view_of(a), a.transmit, a.receive, false, false, 0, peers, mut batches), "the players have complete links")
+    links.mark_other(5)
+    check(not links.update_player_fast(1, view_of(a), a.transmit, a.receive, false, false, 0, peers, mut batches), "the tracked mount still needs a full beacon")
+    check(not links.update_moved_fast(1, view_of(a), a.uuid, a.style, a.color, a.transmit, a.receive, false, false, 0, peers, mut batches), "the tracked mount still needs a full move")
+    check(batches.is_empty(), "declined moves sent nothing")
     println("ok")
 }

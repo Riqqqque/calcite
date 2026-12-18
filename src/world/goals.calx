@@ -1569,17 +1569,19 @@ pub struct Wrapped {
 // per-tick queries (`panicking`, `breeding`, `ranged_target`, `tempting`, `defended`,
 // `melee_path_due`, `has_plugin_goals`, `plugin_held`).
 const KIND_PANIC: u32 = 1
-const KIND_BREED: u32 = 2
+// Most adult animals have a BreedGoal but never start it. Once one runs,
+// breeding() checks the actual entries until clear(), even after removals.
+const MAY_BE_BREEDING: u32 = 2
 const KIND_RANGED: u32 = 4
 const KIND_TEMPT: u32 = 8
 const KIND_DEFEND: u32 = 16
 const KIND_MELEE: u32 = 32
 const KIND_PLUGIN: u32 = 64
 
-fn goal_kind_bit(g: Goal) -> u32 {
+fn goal_kind_bit(g: Goal, running: bool) -> u32 {
     return match g {
         Goal.Panic(_) => KIND_PANIC,
-        Goal.Breed(_) => KIND_BREED,
+        Goal.Breed(_) => if running { MAY_BE_BREEDING } else { 0u32 },
         Goal.Ranged(_) => KIND_RANGED,
         Goal.Tempt(_) => KIND_TEMPT,
         Goal.Defend(_) => KIND_DEFEND,
@@ -1804,7 +1806,7 @@ impl GoalSelector {
 
     /// Whether a `BreedGoal` of its runs, which reads the mobs near it (CAL-158).
     pub fn breeding(self) -> bool {
-        if self.maybe_kinds & KIND_BREED == 0 {
+        if self.maybe_kinds & MAY_BE_BREEDING == 0 {
             return false
         }
         for e in self.entries {
@@ -1936,7 +1938,7 @@ impl GoalSelector {
     /// `addGoal`, its flags and whether it ticks every tick, `requiresUpdateEveryTick`, as its
     /// kind sets them.
     pub fn add(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
-        self.maybe_kinds |= goal_kind_bit(goal)
+        self.maybe_kinds |= goal_kind_bit(goal, false)
         // What plugins change of its type's goals, for a type they change only (CAL-1853).
         if self.edits != none {
             self.add_edited(priority, flags, every_tick, goal)
@@ -2225,6 +2227,11 @@ impl GoalSelector {
 
     pub fn set_running(mut self, i: usize, on: bool) {
         self.entries[i].running = on
+        if on {
+            if let Goal.Breed(_) = self.entries[i].goal {
+                self.maybe_kinds |= MAY_BE_BREEDING
+            }
+        }
     }
 
     pub fn every_tick(self, i: usize) -> bool {
@@ -2455,7 +2462,8 @@ impl GoalSelector {
     }
 
     pub fn put(mut self, i: usize, g: own Goal) {
-        self.maybe_kinds |= goal_kind_bit(g)
+        // A goal can be out of its slot when set_running is called.
+        self.maybe_kinds |= goal_kind_bit(g, self.entries[i].running)
         self.entries[i].goal = some(g)
     }
 
@@ -2775,7 +2783,7 @@ pub fn nearest_enemy<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B,
 /// boxes meet `near`, the mob's grown by its reach across and 3 up and down, with
 /// `TargetingConditions.forCombat().range(range)`: as `nearest_enemy` has them, but none where
 /// it's `peaceful`, `canAttack`, and the nearest from its feet.
-pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, near: Aabb, peaceful: bool) -> i32? {
+pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, near: Aabb, peaceful: bool, fox_trust: ((i64, i64)?, (i64, i64)?)? = none) -> i32? {
     if peaceful {
         return none
     }
@@ -2784,6 +2792,11 @@ pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: 
     for p in players {
         if p.id == who.id or p.spectator or p.dead or not p.enemy or who.side.allied(p.side) {
             continue
+        }
+        if let (first, second) = fox_trust {
+            if p.discrete or (p.uuid != none and (p.uuid == first or p.uuid == second)) {
+                continue
+            }
         }
         let half = 0.3
         let b = p.bounds ?? Aabb { min_x: p.x - half, min_y: p.y, min_z: p.z - half, max_x: p.x + half, max_y: p.y + f64(p.height), max_z: p.z + half }

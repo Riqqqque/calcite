@@ -188,20 +188,24 @@ impl CombatTracker {
         return (left, false)
     }
 
+    // Expiring a shared history only needs the timestamps. Leave its
+    // entries and their display names in the old snapshot.
+    pub fn after_expiry(self, tick: i32, alive: bool) -> CombatTracker? {
+        let reset = if self.in_combat { 300 } else { 100 }
+        if not self.taking_damage or (alive and tick - self.last_damage_time <= reset) {
+            return none
+        }
+        return some(CombatTracker { last_damage_time: self.last_damage_time, combat_start: self.combat_start, combat_end: tick })
+    }
+
     /// `recheckStatus` at the entity's tick `tick`, alive or not: where it's been taking damage
     /// and it's died, or gone 100 ticks without a hurt, or 300 in combat, it's out of both and
     /// its hurts are forgotten. Whether it left combat, `onLeaveCombat`.
     pub fn recheck(mut self, tick: i32, alive: bool) -> bool {
-        let reset = if self.in_combat { 300 } else { 100 }
-        if self.taking_damage and (not alive or tick - self.last_damage_time > reset) {
-            let was = self.in_combat
-            self.taking_damage = false
-            self.in_combat = false
-            self.combat_end = tick
-            self.entries.clear()
-            return was
-        }
-        return false
+        let done = self.after_expiry(tick, alive) else return false
+        let was = self.in_combat
+        self = done
+        return was
     }
 
     /// How long it's been in combat, at its tick `tick`, or was last, `getCombatDuration`.

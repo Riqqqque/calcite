@@ -7,10 +7,10 @@ import nbt.tag.{Tag}
 import protocol.play.{ChunkData, Heightmap as SentHeightmap}
 import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
 import world.biome_palette.{BiomeContainer}
-import world.block_facts.{block_entity_blocks, block_entity_names, poi_states}
-import world.block_flags.{AIR, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
-import world.block_palette.{BlockContainer}
-import world.blocks.{first_states}
+import world.block_facts.{REDSTONE_CONDUCTOR, block_entity_blocks, block_entity_names, poi_states, state_facts}
+import world.block_flags.{AIR, BLOCK_ENTITY, FLUID, FLUID_RANDOMLY_TICKING, LARGE_COLLISION, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
+import world.block_palette.{BlockContainer, UniformRows}
+import world.blocks.{STATE_COUNT, first_states}
 import world.state_shapes.{ShapeTable, StateRow}
 
 /// The heightmaps, by vanilla's IDs for `Heightmap.Types`. Each column's height is one above the
@@ -39,10 +39,17 @@ const POI: u32 = 1073741824
 // when no comparator exists in the section(s) within 2 horizontal blocks.
 const COMPARATOR: u32 = 2147483648
 
+// A collision may reach outside this cell. Include all block entities for
+// shulker lids, whose shape depends on how far the box has opened.
+const CELL_FACE: u8 = 8
+
 struct BlockStatesData {
     extra: List<StateRow> = List<StateRow>()
     // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
     entries: List<u32>
+    // Two low bits for redstone conduction, then whether the state
+    // or its fluid takes random ticks, then CELL_FACE.
+    cell_flags: List<u8>
     firsts: List<u32>
     biomes: u32
     // Canonical shared all-air single-biome sections (1 per biome ID), shared across all sky
@@ -75,10 +82,17 @@ impl BlockStates {
             panic("there are no biomes")
         }
         var flags = state_flags()
+        let facts = state_facts()
+        var cell_flags = List<u8>()
+        cell_flags.reserve(flags.len())
         let surface = heightmap_bit(WORLD_SURFACE_WG) | heightmap_bit(WORLD_SURFACE)
         let fluid = heightmap_bit(MOTION_BLOCKING) | heightmap_bit(MOTION_BLOCKING_NO_LEAVES)
         for i in 0..flags.len() {
             let f = flags[i]
+            let redstone = if (f & BLOCK_ENTITY) != 0u32 { 2u8 } else if (facts[i] & REDSTONE_CONDUCTOR) != 0u32 { 1u8 } else { 0u8 }
+            let ticks = if (f & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 { 4u8 } else { 0u8 }
+            let face = if f & (LARGE_COLLISION | BLOCK_ENTITY) != 0u32 { CELL_FACE } else { 0u8 }
+            cell_flags.push(redstone | ticks | face)
             if f & AIR == 0 {
                 flags[i] = flags[i] | surface
             }
@@ -110,7 +124,7 @@ impl BlockStates {
         for b in 0u32..biomes {
             empty_sections.push(Shared(Section.from_counted(strategy, PalettedContainer.new(AIR_STATE, strategy), BiomeContainer.new(b, biomes), 0, 0, 0, 0, 0, 0, 0)))
         }
-        return BlockStates { data: Shared(BlockStatesData { entries: flags, firsts: firsts, biomes: biomes, empty_sections: empty_sections }) }
+        return BlockStates { data: Shared(BlockStatesData { entries: flags, cell_flags: cell_flags, firsts: firsts, biomes: biomes, empty_sections: empty_sections }) }
     }
 
     /// The table with custom blocks' states after vanilla's (CAL-1565): `firsts` each block's
@@ -203,6 +217,15 @@ impl BlockStates {
         for row in self.data.value.extra {
             colors.push(colors[usize(row.template)])
         }
+    }
+
+    /// The static result used to index sections. Spawning checks this against
+    /// its complete state table before it uses the index.
+    pub fn static_conductor(self, state: u32) -> bool? {
+        if usize(state) >= self.data.value.cell_flags.len() { return none }
+        let v = self.data.value.cell_flags[usize(state)] & 3u8
+        if v == 2u8 { return none }
+        return some(v == 1u8)
     }
 
     /// How many block states there are.
@@ -366,6 +389,7 @@ fn mark(flags: mut List<u32>, firsts: List<u32>, blocks: List<i32>, bits: u32) {
 /// which vanilla doesn't, so light needn't look for them in a section with none, and the points of
 /// interest, so a chunk's needn't be looked for in a section with none as it loads (CAL-160).
 pub struct Section {
+    uniform: UniformRows = UniformRows()
     block_container: BlockContainer
     block_registry_size: u32
     biome_container: BiomeContainer
@@ -395,14 +419,18 @@ impl Section {
 
     /// A section of the given containers, counted as `recalcBlockCounts` counts them.
     pub fn from(table: BlockStates, states: own PalettedContainer, biomes: own BiomeContainer) -> Section {
-        var s = Section { block_container: BlockContainer.from_paletted(states, table.block_strategy()), block_registry_size: table.len(), biome_container: biomes, non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
+        var rows = UniformRows()
+        let blocks = BlockContainer.from_section(states, table.block_strategy(), mut rows)
+        var s = Section { block_container: blocks, uniform: rows, block_registry_size: table.len(), biome_container: biomes, non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
         s.recount(table)
         return s
     }
 
     /// A section of the given containers with precomputed counts.
     pub fn from_counted(strategy: Strategy, states: own PalettedContainer, biomes: own BiomeContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32, comparators: i32) -> Section {
-        return Section { block_container: BlockContainer.from_paletted(states, strategy), block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
+        var rows = UniformRows()
+        let blocks = BlockContainer.from_section(states, strategy, mut rows)
+        return Section { block_container: blocks, uniform: rows, block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
     }
 
     /// The state at `x`, `y`, `z`, each from 0 to 15.
@@ -410,7 +438,8 @@ impl Section {
         if ((x | y | z) & ~15) != 0 {
             return self.block_container.get(x, y, z)
         }
-        return self.block_container.get_index(usize.wrap((y << 8) | (z << 4) | x))
+        if self.uniform.has(y, z) { return self.uniform.state }
+        return self.block_container.get_at(usize.wrap((y << 8) | (z << 4) | x))
     }
 
     /// Scans `start_roll..speed` consecutive `BlockRandom` rolls directly against this section's
@@ -419,16 +448,8 @@ impl Section {
     pub fn scan_random_ticks(self, table: BlockStates, start_roll: i32, speed: i32, rv: i32) -> (i32, i32, i32, i32, i32, u32, u32) {
         var r = start_roll
         var cur = rv
-        if self.block_container.bits() == 0 {
-            let state = self.block_container.get_index(0)
-            if state == AIR_STATE {
-                while r < speed {
-                    cur = cur * 3 + 1013904223
-                    r += 1
-                }
-                return (cur, -1, 0, 0, 0, AIR_STATE, 0u32)
-            }
-            let flags = table.flags(state)
+        if let BlockContainer.Single { value: state, .. } = self.block_container {
+            let flags = if state == AIR_STATE { 0u32 } else { table.flags(state) }
             if (flags & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) == 0u32 {
                 while r < speed {
                     cur = cur * 3 + 1013904223
@@ -449,7 +470,7 @@ impl Section {
             let lx = v & 15
             let ly = (v >> 16) & 15
             let lz = (v >> 8) & 15
-            let state = self.block_container.get_index(usize.wrap((ly << 8) | (lz << 4) | lx))
+            let state = if self.uniform.has(ly, lz) { self.uniform.state } else { self.block_container.get_at(usize.wrap((ly << 8) | (lz << 4) | lx)) }
             if state != AIR_STATE {
                 let flags = table.flags(state)
                 if (flags & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
@@ -475,6 +496,7 @@ impl Section {
         if old == state {
             return old
         }
+        self.uniform.forget(y, z)
         let old_flags = table.entry(old)
         let new_flags = if state == AIR_STATE { AIR } else { table.entry(state) }
         if old_flags == new_flags {
@@ -749,6 +771,53 @@ pub struct TerrainEdits {
     pub block_entities: List<Tag> = []
 }
 
+// Each group covers 64 adjacent blocks in YZX order. Only groups with
+// both answers need their own word. Its offset counts the mixed groups
+// before it, independent of which sections have since been edited.
+struct CellGroups {
+    present: u64 = 0u64
+    mixed: u64 = 0u64
+    offset: usize = 0
+}
+
+impl CellGroups {
+    fn append(mut self, words: mut List<u64>, bit: u64, value: u64) {
+        if value == 0u64 { return }
+        self.present |= bit
+        if value != ~0u64 {
+            self.mixed |= bit
+            words.push(value)
+        }
+    }
+
+    fn has(self, words: List<u64>, index: usize) -> bool {
+        let bit = 1u64 << (index >> 6)
+        if (self.present & bit) == 0u64 { return false }
+        if (self.mixed & bit) == 0u64 { return true }
+        let at = self.offset + usize.wrap((self.mixed & (bit - 1u64)).count_ones())
+        return (words[at] & (1u64 << (index & 63usize))) != 0u64
+    }
+}
+
+struct ChangedCells {
+    conductors: u64 = 0u64
+    ticking: u64 = 0u64
+}
+
+struct CellIndex {
+    conductors: List<CellGroups> = []
+    ticking: List<CellGroups> = []
+    words: List<u64> = []
+}
+
+// A spawning attempt reads a different column of WORLD_SURFACE each time.
+// Keep the offsets alongside the immutable packed maps. A height write takes
+// the maps back in own_heightmaps and drops this view.
+struct SharedHeights {
+    maps: List<BitStorage>
+    surface: [u16; 256]
+}
+
 /// A column of sections from the bottom of a dimension to its top, and its heightmaps, as
 /// vanilla's `LevelChunk` holds them. Positions in it are a block's `x` and `z` in the chunk,
 /// each 0 to 15, and its `y` in the world.
@@ -771,7 +840,7 @@ pub struct Chunk {
     // A heightmap for each kind, by its ID: each column's height above `min_y`, `x` + 16 `z`.
     // Empty once `share()` moves the heightmaps into `shared_heightmaps` for copy-on-write sharing.
     heightmaps: List<BitStorage>
-    shared_heightmaps: Shared<List<BitStorage>>? = none
+    shared_heightmaps: Shared<SharedHeights>? = none
     // The `_WG` heightmaps it holds as a chunk in the world, a bit each as `heightmap_bit` gives
     // it: those a height query primed, or its save held (CAL-912).
     held_wg: u32 = 0
@@ -784,6 +853,15 @@ pub struct Chunk {
     section_hashes: Shared<List<(u64, u64)>>? = none
     // Cached bitmask of sections `0..min(section_count, 64)` with any random-ticking block or fluid.
     tick_mask: u64 = 0u64
+    // Snapshots share the original masks. A write can only invalidate one
+    // group of 64 cells in the copy that was edited.
+    cells: Shared<CellIndex>? = none
+    changed_cells: List<ChangedCells> = []
+    conductor_sections: u64 = 0u64
+    solid_sections: u64 = 0u64
+    indexed_ticks: u64 = 0u64
+    // A set bit proves no collision shape reaches in from an adjacent cell.
+    contained_sections: u64 = 0u64
     // Whether anything in it may have changed since `take_changed` last asked, as each method
     // that changes it marks it: what copies a level's chunks for its mob waves copies only these
     // again (CAL-1748).
@@ -806,19 +884,20 @@ impl Chunk {
     fn heightmap_eq(self, other: Chunk) -> bool {
         if let a = self.shared_heightmaps {
             if let b = other.shared_heightmaps {
-                return a.value == b.value
+                return a.value.maps == b.value.maps
             }
-            return a.value == other.heightmaps
+            return a.value.maps == other.heightmaps
         }
         if let b = other.shared_heightmaps {
-            return self.heightmaps == b.value
+            return self.heightmaps == b.value.maps
         }
         return self.heightmaps == other.heightmaps
     }
 
     fn heightmap_get(self, i: usize, col: usize) -> u32 {
         if let sh = self.shared_heightmaps {
-            return sh.value[i].get(col)
+            if i == usize.wrap(WORLD_SURFACE) { return u32(sh.value.surface[col]) }
+            return sh.value.maps[i].get(col)
         }
         return self.heightmaps[i].get(col)
     }
@@ -826,7 +905,7 @@ impl Chunk {
     fn own_heightmaps(mut self) {
         if self.shared_heightmaps != none {
             let hm = match self.shared_heightmaps {
-                some(sh) => sh.value.copy(),
+                some(sh) => sh.value.maps.copy(),
                 none => List<BitStorage>(),
             }
             self.heightmaps = hm
@@ -852,16 +931,23 @@ impl Chunk {
     /// `now` doesn't share with it: its heightmaps, and each section `now` has set since, its
     /// blocks' storage (CAL-1748).
     pub fn bytes_apart_from(self, now: Chunk) -> u64 {
-        var bytes = 0u64
+        var bytes = u64(self.changed_cells.capacity()) * 16u64
+        if let old = self.cells {
+            if now.cells == none {
+                bytes += u64(old.value.words.capacity()) * 8u64
+                bytes += u64(old.value.conductors.capacity() + old.value.ticking.capacity()) * 24u64
+            }
+        }
         var share_hm = false
         if let a = self.shared_heightmaps {
             if let b = now.shared_heightmaps {
-                share_hm = a.value == b.value
+                share_hm = a.value.maps == b.value.maps
             }
         }
         if not share_hm {
             if let sh = self.shared_heightmaps {
-                for h in sh.value {
+                bytes += 512u64
+                for h in sh.value.maps {
                     bytes += storage_bytes(h.bits(), h.len())
                 }
             } else {
@@ -931,7 +1017,7 @@ impl Chunk {
     /// A chunk constructed from owned sections (`some`) and canonical shared all-air single-biome
     /// sections (`none`, indexed by `empty_biomes[i]`).
     @track_caller
-    pub fn of_with_empty(min_y: i32, sections: own List<Section?>, empty_biomes: List<u32>, table: BlockStates) -> Chunk {
+    pub fn of_with_empty(min_y: i32, sections: own List<Section?>, empty_biomes: List<u32>, table: BlockStates, index_cells: bool = true) -> Chunk {
         let n = sections.len()
         if n == 0 or min_y & 15 != 0 {
             panic("a chunk needs a section or more from a multiple of 16, not {n} from {min_y}")
@@ -964,7 +1050,11 @@ impl Chunk {
             }
             idx += 1
         }
-        return Chunk.of_mixed(min_y, mine, kept, place)
+        var chunk = Chunk.of_mixed(min_y, mine, kept, place)
+        if index_cells and n <= 64usize and table.len() == STATE_COUNT {
+            chunk.index_cells(table)
+        }
+        return chunk
     }
     @track_caller
     pub fn of_mixed(min_y: i32, mine: own List<Section>, kept: own List<Shared<Section>?>, place: own List<u8>) -> Chunk {
@@ -1026,7 +1116,12 @@ impl Chunk {
                 hm.push(h)
             }
             self.heightmaps = List<BitStorage>()
-            self.shared_heightmaps = some(Shared(hm))
+            var surface: [u16; 256] = [0u16; 256]
+            let index = usize.wrap(WORLD_SURFACE)
+            for col in 0..256usize {
+                surface[col] = u16.wrap(hm[index].get(col))
+            }
+            self.shared_heightmaps = some(Shared(SharedHeights { maps: hm, surface: surface }))
         }
     }
 
@@ -1103,10 +1198,10 @@ impl Chunk {
         let section = usize.wrap((cy - self.bottom) >> 4)
         let p = self.place[section]
         if p != SHARED {
-            return self.mine[usize(p)].biome(x & 15, cy & 15, z & 15)
+            return self.mine[usize(p)].biome_container.get(x & 15, cy & 15, z & 15)
         }
         return match self.kept[section] {
-            some(s) => s.value.biome(x & 15, cy & 15, z & 15),
+            some(s) => s.value.biome_container.get(x & 15, cy & 15, z & 15),
             none => panic("section {section} is neither a chunk's own nor shared"),
         }
     }
@@ -1210,7 +1305,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections and heightmaps) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask }
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, cells: self.cells.copy(), changed_cells: self.changed_cells.copy(), conductor_sections: self.conductor_sections, solid_sections: self.solid_sections, indexed_ticks: self.indexed_ticks, contained_sections: self.contained_sections }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -1494,7 +1589,24 @@ impl Chunk {
                 break
             }
             rem &= rem - 1u64
-            let r0 = if sec_idx == start_sec { start_roll } else { 0 }
+            var r0 = if sec_idx == start_sec { start_roll } else { 0 }
+            if (self.indexed_ticks & (1u64 << sec_idx)) != 0u64 {
+                // A hit still reads the live state and flags. A miss advances
+                // the same generator as Section.scan_random_ticks.
+                if let bits = self.cells {
+                    let groups = bits.value.ticking[sec_idx]
+                    let changed = if sec_idx < self.changed_cells.len() { self.changed_cells[sec_idx].ticking } else { 0u64 }
+                    while r0 < speed {
+                        let next = cur * 3 + 1013904223
+                        let v = next >> 2
+                        let index = usize.wrap((((v >> 16) & 15) << 8) | (((v >> 8) & 15) << 4) | (v & 15))
+                        if changed & (1u64 << (index >> 6)) != 0u64 or groups.has(bits.value.words, index) { break }
+                        cur = next
+                        r0 += 1
+                    }
+                    if r0 >= speed { continue }
+                }
+            }
             let p = self.place[sec_idx]
             let (next_rv, hit_roll, lx, ly, lz, state, flags) = if p != SHARED {
                 self.mine[usize(p)].scan_random_ticks(table, r0, speed, cur)
@@ -1613,6 +1725,116 @@ impl Chunk {
         return usize.wrap(i)
     }
 
+    fn index_cells(mut self, table: BlockStates) {
+        var bits = CellIndex()
+        var states = List<u32>()
+        for sec in 0..self.place.len() {
+            let slot = self.place[sec]
+            let bit = 1u64 << sec
+            if slot == SHARED {
+                // of_with_empty shares only the table's uniform air sections.
+                self.contained_sections |= bit
+                continue
+            }
+            if self.mine[usize(slot)].block_registry_size > table.len() { continue }
+            if self.mine[usize(slot)].only_air() {
+                if self.mine[usize(slot)].only_uniform_air() { self.contained_sections |= bit }
+                continue
+            }
+            // A palette can still name an unused ID from an older registry.
+            // Project only states actually stored at a block position.
+            var one = -1
+            if self.mine[usize(slot)].block_container.bits() == 0 {
+                let state = self.mine[usize(slot)].block_container.get_at(0)
+                if state >= STATE_COUNT { continue }
+                one = i32(table.data.value.cell_flags[usize(state)])
+            } else {
+                self.mine[usize(slot)].block_container.values_into(mut states)
+            }
+            var conductors = CellGroups { offset: bits.words.len() }
+            var ticks = CellGroups()
+            var dynamic = false
+            var face = false
+            if one >= 0 {
+                dynamic = (one & 2) != 0
+                face = (one & i32(CELL_FACE)) != 0
+                if (one & 1) != 0 { conductors.present = ~0u64 }
+                if (one & 4) != 0 { ticks.present = ~0u64 }
+            } else {
+                var rolls: [u64; 64] = [0u64; 64]
+                var unknown = false
+                for group in 0..64usize {
+                    var solid = 0u64
+                    var random = 0u64
+                    var live = 0u8
+                    for i in 0..64usize {
+                        let state = states[(group << 6) | i]
+                        if state >= STATE_COUNT {
+                            unknown = true
+                            break
+                        }
+                        let value = table.data.value.cell_flags[usize(state)]
+                        live |= value
+                        solid |= u64(value & 1u8) << i
+                        random |= ((u64(value) >> 2) & 1u64) << i
+                    }
+                    if unknown { break }
+                    if (live & 2u8) != 0u8 { dynamic = true }
+                    if (live & CELL_FACE) != 0u8 { face = true }
+                    conductors.append(mut bits.words, 1u64 << group, solid)
+                    rolls[group] = random
+                }
+                if dynamic or unknown { bits.words.truncate(conductors.offset) }
+                if unknown { continue }
+                if (self.tick_mask & bit) != 0u64 {
+                    ticks.offset = bits.words.len()
+                    for group in 0..64usize {
+                        ticks.append(mut bits.words, 1u64 << group, rolls[group])
+                    }
+                }
+            }
+            if not face { self.contained_sections |= bit }
+            if not dynamic {
+                while bits.conductors.len() < sec { bits.conductors.push(CellGroups()) }
+                bits.conductors.push(conductors)
+                self.conductor_sections |= bit
+                if conductors.present == ~0u64 and conductors.mixed == 0u64 {
+                    self.solid_sections |= bit
+                }
+            }
+            if (self.tick_mask & bit) != 0u64 {
+                while bits.ticking.len() < sec { bits.ticking.push(CellGroups()) }
+                bits.ticking.push(ticks)
+                self.indexed_ticks |= bit
+            }
+        }
+        if (self.conductor_sections | self.indexed_ticks) != 0u64 {
+            self.cells = some(Shared(bits))
+        }
+    }
+
+    /// Whether every section touched by this inclusive sweep has only shapes
+    /// confined to their cells. Unknown sections keep the full collision scan.
+    pub fn contained_collisions(self, y0: i32, y1: i32) -> bool {
+        let lo = (y0 >> 4) - (self.bottom >> 4)
+        let hi = (y1 >> 4) - (self.bottom >> 4)
+        if lo < 0 or hi >= 64 or y1 < y0 { return false }
+        let mask = (~0u64 << u64.wrap(lo)) & (~0u64 >> u64.wrap(63 - hi))
+        return self.contained_sections & mask == mask
+    }
+
+    /// Only answers for groups that still have their original static conductor flags.
+    pub fn known_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        let sec = (y >> 4) - (self.bottom >> 4)
+        if sec < 0 or sec >= 64 or self.conductor_sections & (1u64 << u64.wrap(sec)) == 0u64 { return none }
+        let index = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+        let section = usize.wrap(sec)
+        if section < self.changed_cells.len() and self.changed_cells[section].conductors & (1u64 << (index >> 6)) != 0u64 { return none }
+        if self.solid_sections & (1u64 << section) != 0u64 { return some(true) }
+        let bits = self.cells else return none
+        return some(bits.value.conductors[section].has(bits.value.words, index))
+    }
+
     /// Moves any chunk-owned (`mine`) sections into `kept` as `Shared<Section>` so subsequent
     /// `Chunk.copy()` snapshots ref-count bump all 24 sections in O(1) without deep-copying
     /// `PalettedContainer`s. Future `set_block` calls copy-on-write any modified section as usual.
@@ -1689,6 +1911,24 @@ impl Chunk {
         }
         if i < 64usize {
             let bit = 1u64 << u64(i)
+            if self.contained_sections & bit != 0u64 and (state >= STATE_COUNT or table.data.value.cell_flags[usize(state)] & CELL_FACE != 0u8) {
+                self.contained_sections &= ~bit
+            }
+            var conductor = false
+            if self.conductor_sections & bit != 0u64 {
+                let was = table.static_conductor(old)
+                conductor = was == none or was != table.static_conductor(state)
+            }
+            // Only a newly ticking position can make the index miss a tick.
+            // An appended state can have different flags in another registry.
+            let ticking = RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING
+            let added = self.indexed_ticks & bit != 0u64 and (state >= STATE_COUNT or (table.flags(state) & ticking != 0u32 and table.flags(old) & ticking == 0u32))
+            if conductor or added {
+                while self.changed_cells.len() <= i { self.changed_cells.push(ChangedCells()) }
+                let group = 1u64 << u64.wrap(((y & 15) << 2) | ((z & 15) >> 2))
+                if conductor { self.changed_cells[i].conductors |= group }
+                if added { self.changed_cells[i].ticking |= group }
+            }
             if self.mine[o].ticking() > 0 or self.mine[o].ticking_fluids() > 0 {
                 self.tick_mask |= bit
             } else {
@@ -1900,6 +2140,12 @@ impl Chunk {
             }
         }
         self.tick_mask = mask
+        self.indexed_ticks = 0u64
+        self.changed_cells = []
+        self.cells = none
+        self.conductor_sections = 0u64
+        self.solid_sections = 0u64
+        self.contained_sections = 0u64
     }
 
     /// The bottom of the highest section that isn't only air, or the chunk's bottom if they all
@@ -2135,7 +2381,7 @@ impl Chunk {
     pub fn heightmap_longs(self, kind: i32) -> List<i64> {
         let idx = heightmap_index(kind)
         if let sh = self.shared_heightmaps {
-            return sh.value[idx].longs()
+            return sh.value.maps[idx].longs()
         }
         return self.heightmaps[idx].longs()
     }

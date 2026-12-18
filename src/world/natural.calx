@@ -471,6 +471,9 @@ pub interface SpawnLevel {
     /// The state at the block of the chunk being spawned in, as `ChunkAccess.getBlockState` reads
     /// it: not asked of the level, so no chunk read is remembered or ticketed (CAL-614).
     fn chunk_state(self, x: i32, y: i32, z: i32) -> u32
+    fn known_spawn_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        return none
+    }
     /// The height of the column in heightmap `kind`, one above the highest block it counts, as
     /// `Level.getHeight` gives it.
     fn surface(self, kind: i32, x: i32, z: i32) -> i32
@@ -1130,13 +1133,17 @@ impl SpawnState {
                             let row = (cz - self.grid_min_cz) * self.grid_w
                             var cx = cx0
                             while cx <= cx1 {
+                                let slot = usize.wrap(row + (cx - self.grid_min_cx))
+                                var gi = self.grid_offsets[slot]
+                                let gend = self.grid_offsets[slot + 1]
+                                if gi == gend {
+                                    cx += 1
+                                    continue
+                                }
                                 let cmin_x = f64(cx << 6)
                                 let cmax_x = f64((cx + 1) << 6)
                                 let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
                                 if cdx * cdx + cdz2 < 16384.0 {
-                                    let slot = usize.wrap(row + (cx - self.grid_min_cx))
-                                    var gi = self.grid_offsets[slot]
-                                    let gend = self.grid_offsets[slot + 1]
                                     let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
                                     let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
                                     if fdx * fdx + fdz * fdz < 16384.0 {
@@ -1380,13 +1387,17 @@ impl SpawnState {
                                 let row = (cz - self.grid_min_cz) * self.grid_w
                                 var cx = cx0
                                 while cx <= cx1 {
+                                    let slot = usize.wrap(row + (cx - self.grid_min_cx))
+                                    var gi = self.grid_offsets[slot]
+                                    let gend = self.grid_offsets[slot + 1]
+                                    if gi == gend {
+                                        cx += 1
+                                        continue
+                                    }
                                     let cmin_x = f64(cx << 6)
                                     let cmax_x = f64((cx + 1) << 6)
                                     let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
                                     if cdx * cdx + cdz2 < 16384.0 {
-                                        let slot = usize.wrap(row + (cx - self.grid_min_cx))
-                                        var gi = self.grid_offsets[slot]
-                                        let gend = self.grid_offsets[slot + 1]
                                         let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
                                         let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
                                         if fdx * fdx + fdz * fdz < 16384.0 {
@@ -1522,6 +1533,7 @@ pub struct Natural {
     // bit 5 (32): lidded
     // bit 6 (64): is_air
     fast_flags: List<u8>
+    indexed_conductors: bool = false
 }
 
 const FAST_EMPTY_MASK: u8 = 3u8
@@ -1588,6 +1600,7 @@ impl Natural {
         let infested = Infested.new(facts)
         var liquid = List<bool>()
         var fast_flags = List<u8>()
+        var indexed_conductors = true
         let state_count = facts.table.len()
         liquid.reserve(usize(state_count))
         fast_flags.reserve(usize(state_count))
@@ -1623,6 +1636,11 @@ impl Natural {
             }
             if facts.is_air(s) {
                 f = f | FAST_AIR
+            }
+            if let known = facts.table.static_conductor(s) {
+                if lidded or known != ((f & FAST_REDSTONE_STATIC) != 0u8) {
+                    indexed_conductors = false
+                }
             }
             fast_flags.push(f)
         }
@@ -1672,6 +1690,7 @@ impl Natural {
             golem_refused: golem_refused,
             golem_ground: golem_ground,
             fast_flags: fast_flags,
+            indexed_conductors: indexed_conductors,
         }
     }
 
@@ -1690,6 +1709,13 @@ impl Natural {
             return level.spawn_moving_whole(x, y, z)
         }
         return self.facts.collision_full_block(state)
+    }
+
+    fn pack_blocked<L: SpawnLevel>(self, level: L, x: i32, y: i32, z: i32) -> bool {
+        if self.indexed_conductors {
+            if let blocked = level.known_spawn_conductor(x, y, z) { return blocked }
+        }
+        return self.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z)
     }
 
     // Live `BlockState.isRedstoneConductor(level, pos)` aware of open shulker box lids
@@ -2533,6 +2559,18 @@ pub struct SpawnPlace {
     pub ominous_layers: u8 = OMINOUS_LAYERS
 }
 
+/// Player distance checks shared by a spawn position's three random walks.
+/// Each step changes X and Z only, so the same vertical bounds cover all three.
+pub struct SpawnPackRange {
+    y: f64
+    far_sq: f64
+    beyond: bool
+    clear_y: bool
+    ref_x: f64 = 0.0
+    ref_z: f64 = 0.0
+    safe_r_sq: f64 = 0.0
+}
+
 impl SpawnPlace {
     // `WorldBorder.isWithinBounds(x, z)`.
     fn within(self, x: f64, z: f64) -> bool {
@@ -2548,11 +2586,46 @@ impl SpawnPlace {
         return some(d)
     }
 
-    fn hint_player_dist_sq(self, hint: usize, x: f64, y: f64, z: f64) -> f64 {
+    pub fn pack_range(self, y: f64, category: i32) -> SpawnPackRange {
+        let far = despawn_distance(category)
+        let far_sq = f64(far * far)
+        var dy = 0.0
         if let idx = self.player_index {
-            return idx.hint_dist_sq(hint, x, y, z)
+            if not idx.nodes.is_empty() {
+                let root = idx.nodes[0]
+                if y < root.min_y { dy = root.min_y - y }
+                if y > root.max_y { dy = y - root.max_y }
+            }
         }
-        return f64.INFINITY
+        return SpawnPackRange { y: y, far_sq: far_sq, beyond: dy * dy > far_sq, clear_y: dy * dy > 576.0 }
+    }
+
+    /// Reject within 24 blocks, otherwise return an upper bound on the nearest
+    /// distance squared. A mob with a shorter range rechecks the exact distance.
+    pub fn pack_distance(self, pack: mut SpawnPackRange, x: f64, z: f64, hint: mut usize) -> f64? {
+        // Keep the biome reads and random draws even beyond the category's range.
+        if pack.beyond { return some(f64.INFINITY) }
+        let idx = self.player_index else return self.nearest_player_dist(x, pack.y, z, mut hint)
+        var clear = pack.clear_y
+        if not clear and pack.safe_r_sq > 0.0 {
+            let dx = x - pack.ref_x
+            let dz = z - pack.ref_z
+            clear = dx * dx + dz * dz < pack.safe_r_sq
+        }
+        if clear {
+            let d = idx.hint_dist_sq(hint, x, pack.y, z)
+            if d <= pack.far_sq { return some(d) }
+        }
+        let d = idx.nearest_spawn(x, pack.y, z, mut hint) else return none
+        if not pack.clear_y {
+            let radius = d.sqrt() - 24.0 - 1.0e-6
+            if radius > 0.0 {
+                pack.ref_x = x
+                pack.ref_z = z
+                pack.safe_r_sq = radius * radius
+            }
+        }
+        return some(d)
     }
 
     // `hasNearbyAlivePlayer`: a player alive and not spectating nearer x, y, z than `range`.
@@ -3092,12 +3165,11 @@ fn spawn_category_for_chunk_limited<L: SpawnLevel + CollisionBlocks, M: MobMaker
 // there. At each step whose place passes, its mob is made, turned, checked and finalized with
 // the pack's group, and added; at the fourth from the place, that's all.
 fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, x: i32, y: i32, z: i32, player_hint: mut usize, r: mut T) ! Thrown {
-    if n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
+    if n.pack_blocked(level, x, y, z) {
         return
     }
-    let cat_far = despawn_distance(category)
-    let cat_far_sq = f64(cat_far * cat_far)
     let fy = f64(y)
+    var pack = place.pack_range(fy, category)
     let has_respawn = place.respawn != none
     var rx = 0.0
     var ry_sq = 0.0
@@ -3108,10 +3180,6 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
         ry_sq = dy * dy
         rz = f64(sz) + 0.5
     }
-    var has_safe = false
-    var ref_x = 0.0
-    var ref_z = 0.0
-    var safe_r_sq = 0.0
     var cluster = 0
     for _ in 0..3 {
         var px = x
@@ -3140,32 +3208,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                 continue
             }
-            var d = 0.0
-            var got_d = false
-            if has_safe {
-                let mdx = fx - ref_x
-                let mdz = fz - ref_z
-                if mdx * mdx + mdz * mdz < safe_r_sq {
-                    let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
-                    if dh <= cat_far_sq {
-                        d = dh
-                        got_d = true
-                    }
-                }
-            }
-            if not got_d {
-                let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
-                d = d_exact
-                if place.player_index != none {
-                    let r_safe = d_exact.sqrt() - 24.0 - 1.0e-6
-                    if r_safe > 0.0 {
-                        has_safe = true
-                        ref_x = fx
-                        ref_z = fz
-                        safe_r_sq = r_safe * r_safe
-                    }
-                }
-            }
+            let d = place.pack_distance(mut pack, fx, fz, mut player_hint) else continue
             var just_picked = false
             var picked_biome = -1
             var picked_below: u32? = none
@@ -3232,12 +3275,11 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
 }
 
 fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, x: i32, y: i32, z: i32, player_hint: mut usize, r: mut T, remaining: i32, cap: i32) ! Thrown {
-    if n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
+    if n.pack_blocked(level, x, y, z) {
         return
     }
-    let cat_far = despawn_distance(category)
-    let cat_far_sq = f64(cat_far * cat_far)
     let fy = f64(y)
+    var pack = place.pack_range(fy, category)
     let has_respawn = place.respawn != none
     var rx = 0.0
     var ry_sq = 0.0
@@ -3248,10 +3290,6 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
         ry_sq = dy * dy
         rz = f64(sz) + 0.5
     }
-    var has_safe = false
-    var ref_x = 0.0
-    var ref_z = 0.0
-    var safe_r_sq = 0.0
     var cluster = 0
     for _ in 0..3 {
         var px = x
@@ -3280,32 +3318,7 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
             if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                 continue
             }
-            var d = 0.0
-            var got_d = false
-            if has_safe {
-                let mdx = fx - ref_x
-                let mdz = fz - ref_z
-                if mdx * mdx + mdz * mdz < safe_r_sq {
-                    let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
-                    if dh <= cat_far_sq {
-                        d = dh
-                        got_d = true
-                    }
-                }
-            }
-            if not got_d {
-                let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
-                d = d_exact
-                if place.player_index != none {
-                    let r_safe = d_exact.sqrt() - 24.0 - 1.0e-6
-                    if r_safe > 0.0 {
-                        has_safe = true
-                        ref_x = fx
-                        ref_z = fz
-                        safe_r_sq = r_safe * r_safe
-                    }
-                }
-            }
+            let d = place.pack_distance(mut pack, fx, fz, mut player_hint) else continue
             var just_picked = false
             var picked_biome = -1
             var picked_below: u32? = none
@@ -3425,7 +3438,7 @@ impl SpawnPack {
         let z = chunk_z * 16 + r.next_int_below(16)
         let surface = level.surface(WORLD_SURFACE, x, z)
         let y = r.next_int_below(surface - place.min_y + 1) + place.min_y
-        if y < place.min_y + 1 or n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
+        if y < place.min_y + 1 or n.pack_blocked(level, x, y, z) {
             return none
         }
         return some(SpawnPack { chunk_x: chunk_x, chunk_z: chunk_z, category: category, x: x, y: y, z: z, player_hint: player_hint })

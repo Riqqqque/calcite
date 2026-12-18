@@ -34,7 +34,7 @@ import world.item_tracker.{Sent, Tracker as ItemTracker}
 import world.leash.{Held, Leash}
 import world.living.{ArmorStand, LivingFacts, Warding}
 import world.loot.{LootParams}
-import world.mob.{ALLAY, BREEZE, CAT, CHICKEN, COW, CREEPER, IRON_GOLEM, LLAMA, Mob, MobLight, OWN, PIG, PIGLIN, PILLAGER, SHEEP, SKELETON, TRADER_LLAMA, VILLAGER, VINDICATOR, WANDERING_TRADER, WOLF, ZOMBIE}
+import world.mob.{ALLAY, AXOLOTL, BREEZE, CAT, CHICKEN, COW, CREEPER, DROWNED, IRON_GOLEM, LLAMA, Mob, MobLight, MobOrder, OWN, PIG, PIGLIN, PIGLIN_BRUTE, PILLAGER, SHEEP, SKELETON, SLIME, TRADER_LLAMA, VILLAGER, VINDICATOR, WANDERING_TRADER, WARDEN, WITHER_SKELETON, WOLF, ZOMBIE}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
 import world.variants.{MobFacts}
@@ -417,7 +417,261 @@ fn test_prey_near_parity(v: Vanilla) {
     range_creeper.living.hurt_by_mob = some(far_cat_uuid)
     let rc_hurt_prey = es.prey_near(range_creeper, lf)
     check(has_follower(rc_hurt_prey, 321), String("prey_near must pull out-of-wide hurt_by_mob"))
+
+    test_prey_changes(lf, mf)
+    test_split_prey(lf, mf)
+
+    // A goal can keep an otherwise filtered mob in its original section order.
+    var nearby = Entities.new()
+    nearby.add_mob(Mob.made(lf, mf, CAT, 0u32, 331, 331i64, 1.5, 64.0, 0.5))
+    nearby.add_mob(Mob.made(lf, mf, PIG, 0u32, 332, 332i64, 2.5, 64.0, 0.5))
+    nearby.add_mob(Mob.made(lf, mf, PIG, 0u32, 333, 333i64, 3.5, 64.0, 0.5))
+    var watcher = Mob.made(lf, mf, CREEPER, 0u32, 330, 330i64, 0.5, 64.0, 0.5)
+    watcher.add_live_goal(6, FLAG_LOOK, false, Goal.LookAtPlayer(LookAtPlayer { distance: 8.0f32, of: LOOK_MOBS, look_at: some(332) }))
+    let kept = nearby.prey_near(watcher, lf)
+    check(kept.len() == 2 and kept[0].id == 331 and kept[1].id == 332, String("expected the cat then only the watched pig"))
+    var slime = Mob.made(lf, mf, SLIME, 0u32, 334, 334i64, 0.5, 64.0, 0.5)
+    slime.add_live_goal(6, FLAG_LOOK, false, Goal.LookAtPlayer(LookAtPlayer { distance: 8.0f32, of: LOOK_MOBS, look_at: some(332) }))
+    let watched = nearby.prey_near(slime, lf)
+    check(has_follower(watched, 332), String("the golem search lost the slime's watched pig"))
     println("ok 2 prey_near parity (TRADER_LLAMA, tame/wild WOLF, out-of-wide range semantics)")
+}
+
+fn test_prey_changes(lf: LivingFacts, mf: MobFacts) {
+    var es = Entities.new()
+    var hunter = Mob.made(lf, mf, CREEPER, 0u32, 340, 340i64, 0.5, 64.0, 0.5)
+    var filter = hunter.copy()
+    filter.species = ZOMBIE
+    check(not filter.prey_wants_species(AXOLOTL), String("zombie hunted axolotls"))
+    filter.species = DROWNED
+    check(filter.prey_wants_species(AXOLOTL), String("drowned ignored axolotls"))
+    filter.species = SKELETON
+    check(not filter.prey_wants_species(PIGLIN_BRUTE), String("skeleton hunted piglin brutes"))
+    filter.species = WITHER_SKELETON
+    check(filter.prey_wants_species(PIGLIN_BRUTE), String("wither skeleton ignored piglin brutes"))
+    filter.species = CREEPER
+    filter.seeks_golems = false
+    check(not filter.prey_wants_species(IRON_GOLEM), String("creeper hunted golems"))
+    filter.seeks_golems = true
+    check(filter.prey_wants_species(IRON_GOLEM), String("explicit golem search lost"))
+    let pig = Mob.made(lf, mf, PIG, 0u32, 341, 341i64, 1.5, 64.0, 0.5)
+    let uuid = pig.living.body.uuid
+    es.add_mob(pig)
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 342, 342i64, 128.5, 64.0, 0.5))
+    es.begin_tick()
+    _ = es.prepare_targets()
+    check(es.prey_near(hunter, lf).is_empty(), String("pig or distant cat kept"))
+    hunter.target = some(999)
+    check(es.prey_near(hunter, lf).is_empty(), String("non-mob target kept the pig"))
+    hunter.target = none
+    var pinned = hunter.copy()
+    pinned.add_live_goal(6, FLAG_LOOK, false, Goal.LookAtPlayer(LookAtPlayer { distance: 8.0f32, of: LOOK_MOBS, look_at: some(341) }))
+    check(has_follower(es.prey_near(pinned, lf), 341), String("goal lost a pig with no cats nearby"))
+    hunter.ai_orders = some([MobOrder.Attack(341)])
+    check(has_follower(es.prey_near(hunter, lf), 341), String("a plugin's attack was lost"))
+    hunter.ai_orders = none
+    hunter.living.hurt_by_mob = some(uuid)
+    check(has_follower(es.prey_near(hunter, lf), 341), String("local attacker hidden"))
+    hunter.living.hurt_by_mob = none
+    var cat = es.lend_mob(342)!
+    cat.living.body.x = -1.5
+    es.give_back_mob(cat)
+    check(has_follower(es.prey_near(hunter, lf), 342), String("cat moved into range"))
+    es.remove(342)
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 345, 345i64, 1.5, 64.0, 0.5))
+    check(has_follower(es.prey_near(hunter, lf), 345), String("new cat in the middle of a tick"))
+    es.remove(345)
+    var changed = es.lend_mob(341)!
+    changed.species = CAT
+    es.give_back_mob(changed)
+    check(has_follower(es.prey_near(hunter, lf), 341), String("new species on return"))
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 342, 343i64, -1.5, 64.0, 0.5))
+    let before = es.prey_near(hunter, lf)
+    es.end_tick()
+    let plain = es.prey_near(hunter, lf)
+    check(before.len() == 2 and plain.len() == 2 and before[0].id == plain[0].id and before[1].id == plain[1].id, String("order across sections after an ID was reused"))
+    es.remove(341)
+    es.remove(342)
+    for i in 0..129 {
+        es.add_mob(Mob.made(lf, mf, WOLF, 0u32, 400 + i, 400i64 + i64(i), 256.5, 64.0, 0.5))
+    }
+    es.begin_tick()
+    _ = es.prepare_targets()
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 343, 344i64, 1.5, 64.0, 0.5))
+    check(has_follower(es.prey_near(hunter, lf), 343), String("nearby cat lost after the list filled"))
+    es.end_tick()
+}
+
+fn test_split_prey(lf: LivingFacts, mf: MobFacts) {
+    var es = Entities.new()
+    es.set_check_entities(true)
+    let hunter = Mob.made(lf, mf, CREEPER, 0u32, 611, 611i64, 0.5, 64.0, 0.5)
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 612, 612i64, 1.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, PIG, 0u32, 613, 613i64, 2.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 614, 614i64, 112.5, 64.0, 0.5))
+    var homes = Map<i32, usize>()
+    homes.insert(613, 1)
+    homes.insert(614, 1)
+    es.migrate(homes, 2)
+    es.begin_tick()
+    _ = es.prepare_targets()
+    es.begin_owner(1)
+    es.read_cut(1)
+    check(es.prey_near(hunter, lf).is_empty(), String("a remote cat was visible in a local search"))
+    var watching = hunter.copy()
+    watching.add_live_goal(6, FLAG_LOOK, false, Goal.LookAtPlayer(LookAtPlayer { distance: 8.0f32, of: LOOK_MOBS, look_at: some(613) }))
+    check(has_follower(es.prey_near(watching, lf), 613), String("local watched pig lost in split search"))
+    var cat = es.lend_mob(614)!
+    cat.living.body.x = 3.5
+    es.give_back_mob(cat)
+    check(has_follower(es.prey_near(hunter, lf), 614), String("local cat moved into range"))
+    es.remove(614)
+    var changed = es.lend_mob(613)!
+    changed.species = CAT
+    es.give_back_mob(changed)
+    check(has_follower(es.prey_near(hunter, lf), 613), String("new local species on return"))
+    es.remove(613)
+    es.add_mob(Mob.made(lf, mf, CAT, 0u32, 615, 615i64, 4.5, 64.0, 0.5))
+    check(has_follower(es.prey_near(hunter, lf), 615), String("new local cat lost"))
+    es.close_cut()
+    es.end_owner()
+    es.begin_owner(0)
+    es.read_cut(0)
+    let theirs = es.prey_near(hunter, lf)
+    check(theirs.len() == 1 and theirs[0].id == 612, String("second owner saw the wrong cat"))
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
+}
+
+fn test_attacker_lookup(lf: LivingFacts, mf: MobFacts) {
+    let far = Mob.made(lf, mf, PIG, 0u32, 41, 41i64, 128.5, 64.0, 0.5)
+    let who = far.living.body.uuid
+    var victim = Mob.made(lf, mf, COW, 0u32, 40, 40i64, 0.5, 64.0, 0.5)
+    victim.living.hurt_by_mob = some(who)
+    var neighbors = Entities.new()
+    neighbors.add_mob(Mob.made(lf, mf, PIG, 0u32, 45, 45i64, 2.5, 64.0, 0.5))
+    neighbors.add_mob(Mob.made(lf, mf, IRON_GOLEM, 0u32, 46, 46i64, 3.5, 64.0, 0.5))
+    check(neighbors.prey_near(victim, lf).is_empty(), String("an absent attacker should not include unrelated neighbors"))
+    var looking = victim.copy()
+    looking.add_live_goal(6, FLAG_LOOK, false, Goal.LookAtPlayer(LookAtPlayer { distance: 8.0f32, of: LOOK_MOBS, look_at: some(45) }))
+    check(has_follower(neighbors.prey_near(looking, lf), 45), String("absent attacker hid a watched pig"))
+    var seeking = victim.copy()
+    seeking.seeks_golems = true
+    check(has_follower(neighbors.prey_near(seeking, lf), 46), String("absent attacker hid a sought golem"))
+    var targeted = victim.copy()
+    targeted.target = some(45)
+    check(has_follower(neighbors.prey_near(targeted, lf), 45), String("absent attacker hid the current target"))
+    neighbors.add_mob(Mob.made(lf, mf, PIG, 0u32, 47, 47i64, 120.5, 64.0, 0.5))
+    var ordered = victim.copy()
+    ordered.ai_orders = some([MobOrder.Attack(47)])
+    check(has_follower(neighbors.prey_near(ordered, lf), 47), String("absent attacker hid a plugin's distant target"))
+    var es = Entities.new()
+    es.add_mob(victim.copy())
+    check(es.hurters_missing() == [who], String("expected the absent attacker"))
+    es.add_mob(far.copy())
+    check(es.hurters_missing().is_empty(), String("attacker added after a miss"))
+    es.remove(41)
+    check(es.living_alive(who) == none, String("removed attacker still present"))
+    es.add_mob(far.copy())
+    check(has_follower(es.prey_near(victim, lf), 41), String("reused ID lost its distant attacker"))
+
+    var second = Mob.made(lf, mf, PIG, 0u32, 42, 42i64, 129.5, 64.0, 0.5)
+    second.living.body.uuid = who
+    es.add_mob(second)
+    check(es.living_by_uuid(who) == some(41), String("first duplicate must win in row order"))
+    es.remove(41)
+    check(es.living_by_uuid(who) == some(42) and es.living_alive(who) == some(true), String("unindexed duplicate lost"))
+    check(has_follower(es.prey_near(victim, lf), 42), String("unindexed duplicate missing from prey"))
+
+    // The distant attacker search includes a removed row until it leaves
+    // the store. The two living lookups deliberately exclude it.
+    es = Entities.new()
+    var removed = far.copy()
+    removed.living.body.removed = true
+    es.add_mob(removed)
+    check(es.living_state(41) == some(0), String("removed row is distinct from absent"))
+    check(es.living_alive(who) == none and es.living_by_uuid(who) == none, String("removed row counted as living"))
+    check(has_follower(es.prey_near(victim, lf), 41), String("removed row lost from distant attacker search"))
+
+    es = Entities.new()
+    es.add_mob(far.copy())
+    check(es.living_state(41) == some(1) and es.living_state(42) == none, String("living and absent victims"))
+    var lent = es.lend_mob(41)!
+    check(es.living_state(41) == none, String("lent victim still visible"))
+    lent.living.body.uuid = (1i64, 2i64)
+    es.give_back_mob(lent)
+    check(es.living_by_uuid((1i64, 2i64)) == some(41) and es.living_by_uuid(who) == none, String("changed mob UUID"))
+    es = Entities.new()
+    es.add_stand(ArmorStand.new(lf, 0u32, 43, 43i64, 128.5, 64.0, 0.5))
+    check(es.living_state(43) == some(1), String("living armor stand"))
+    var stand = es.lend_stand(43)!
+    stand.living.body.uuid = who
+    es.give_back_stand(stand)
+    check(es.living_alive(who) == some(true), String("changed stand UUID"))
+    var dead = es.lend_stand(43)!
+    dead.living.set_health(lf, 0.0f32)
+    es.give_back_stand(dead)
+    check(es.living_state(43) == some(-1), String("dead armor stand"))
+
+    es = Entities.new()
+    es.add_mob(far.copy())
+    var homes = Map<i32, usize>()
+    homes.insert(41, 1)
+    es.migrate(homes, 2)
+    es.begin_tick()
+    es.begin_owner(1)
+    es.remove(41)
+    es.end_owner()
+    es.begin_owner(0)
+    es.read_cut(0)
+    check(es.living_alive(who) == some(true), String("other owner lost the frozen attacker"))
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
+    es.migrate(Map<i32, usize>(), 1)
+    check(es.living_alive(who) == none, String("attacker retained past the cut"))
+
+    // Exercise the live index without the eager cut oracle. Removing and
+    // reusing an ID in one region must leave the old attacker visible in the other.
+    es = Entities.new()
+    es.set_check_entities(false)
+    es.add_mob(victim.copy())
+    es.add_mob(far.copy())
+    var split = Map<i32, usize>()
+    split.insert(41, 1)
+    es.migrate(split, 2)
+    es.begin_tick()
+    check(es.prepare_targets().is_empty(), String("live attacker lost before owner turns"))
+    es.begin_owner(1)
+    es.remove(41)
+    es.add_mob(far.copy())
+    es.remove(41)
+    check(es.living_alive(who) == none, String("removed attacker stayed live for owner"))
+    es.end_owner()
+    es.begin_owner(0)
+    es.read_cut(0)
+    check(es.living_alive(who) == some(true), String("reused ID hid the frozen attacker"))
+    check(es.hurters_missing().is_empty(), String("frozen attacker incorrectly missing"))
+    check(has_follower(es.prey_near(victim, lf), 41), String("far attacker hidden from the other owner's prey"))
+    es.observe_cause(some(41))
+    es.close_cut()
+    check(es.observed_cause() == some(41) and es.living_alive(who) == some(true), String("projectile callback lost the frozen attacker"))
+    es.observe_cause(none)
+    check(es.living_alive(who) == none, String("projectile attacker leaked past the callback"))
+    es.end_owner()
+    es.end_tick()
+    es.begin_tick()
+    check(es.prepare_targets() == [who], String("a departed attacker leaked into the next tick"))
+    es.begin_owner(0)
+    es.add_mob(far.copy())
+    check(es.hurters_missing().is_empty(), String("new attacker hidden after a split miss"))
+    var changed = es.lend_mob(41)!
+    changed.living.body.uuid = (3i64, 4i64)
+    es.give_back_mob(changed)
+    check(es.living_alive((3i64, 4i64)) == some(true), String("changed split UUID hidden by directory"))
+    es.end_owner()
+    es.end_tick()
 }
 
 fn test_brain_near_and_hurt_by_parity(v: Vanilla) {
@@ -429,6 +683,58 @@ fn test_brain_near_and_hurt_by_parity(v: Vanilla) {
     let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
     let ladder = f.default_state(f.block_named(String("minecraft:ladder"))!)
     let blocks = FlatStone { stone: stone, ladder: ladder }
+
+    test_attacker_lookup(lf, mf)
+
+    // Wardens keep the last scan between ticks. Cross the player index threshold in
+    // both directions, then shrink the crowd. The last follower is first in its section.
+    var crowd = Entities.new()
+    crowd.add_mob(Mob.made(lf, mf, WARDEN, 0u32, 700, 700i64, 0.5, 64.0, 0.5))
+    crowd.place_player(701, 2.5, 64.0, 0.5)
+    crowd.add_stand(ArmorStand.new(lf, 0u32, 702, 702i64, 3.5, 64.0, 0.5))
+    for count in [9, 8, 64, 1] {
+        var players = List<Follower>()
+        for k in 1..count {
+            players.push(Follower { id: 800 + k, x: 80.5, y: 64.0, z: 0.5, eyes: 1.62f32, dead: false, spectator: false })
+        }
+        players.push(Follower { id: 701, x: 2.5, y: 64.0, z: 0.5, eyes: 1.62f32, dead: false, spectator: count == 9, riding: count == 8 })
+        crowd.begin_tick()
+        var sounds = List<EntitySound>()
+        while crowd.tick_next(u64.MAX, f, m, t, lf, NoItems {}, blocks, -64, false, players, mut sounds) {}
+        crowd.end_tick()
+        let warden = crowd.lend_mob(700) ?? panic("warden missing at {count} players")
+        check(warden.near.len() == players.len() + 1usize, "stale or missing rows at {count} players")
+        check(warden.near[0].id == 701 and warden.near[1].id == 702, "section order at {count} players")
+        check(warden.near[0].spectator == (count == 9) and warden.near[0].passenger == (count == 8), "stale player flags at {count} players")
+        for i in 0..(players.len() - 1usize) {
+            check(warden.near[i + 2usize].id == players[i].id, "other player order at {count} players")
+        }
+        if count == 1 {
+            check(warden.near.capacity() < 64usize, String("warden retained the whole crowd"))
+        }
+        crowd.give_back_mob(warden)
+    }
+
+    // A stand can be the last attacker without being mob prey. A local
+    // attacker takes precedence over the same UUID reported by another level.
+    for local in [false, true] {
+        var store = Entities.new()
+        let stand = ArmorStand.new(lf, 0u32, 21, 21i64, 64.5, 64.0, 0.5)
+        let who = stand.living.body.uuid
+        var victim = Mob.made(lf, mf, COW, 0u32, 20, 20i64, 0.5, 64.0, 0.5)
+        victim.living.hurt_by_mob = some(who)
+        store.add_mob(victim)
+        if local {
+            store.add_stand(stand)
+        }
+        store.elsewhere.push((who, false))
+        store.begin_tick()
+        var sounds = List<EntitySound>()
+        while store.tick_next(u64.MAX, f, m, t, lf, NoItems {}, blocks, -64, false, List<Follower>(), mut sounds) {}
+        store.end_tick()
+        let after = store.mob(20)
+        check((after.living.hurt_by_mob == some(who)) == local, String("last attacker must resolve locally before looking in other levels"))
+    }
 
     // 1. Every sensor that reads `near` / `near_of` triggers `living_sensor_due()` and runs the
     //    area scan in `brain_near`, while the 5 non-`near` sensors do not.

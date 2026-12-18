@@ -12,7 +12,7 @@ module test.cal_1748
 // waves. The same is run on 1 worker and on 4, which must go the same way.
 
 import nbt.tag.{Tag}
-import server.level.{parse_check_terrain}
+import server.level.{Level, parse_check_terrain}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
 import std.fs.{is_dir, remove_dir_all}
@@ -151,6 +151,84 @@ fn split_waves(rig: mut Rig, east: usize) -> String {
     let (still, rests, kept) = rig.server.mob_terrain_shares(0)
     check(still == 0 and rests == 0 and kept == 0, "with the waves stopped, shares are kept: {still} chunks, {rests} rests, {kept} bytes")
     return out
+}
+
+// Keep the first worker's view through a ticket change. Its snapshot must stay
+// intact while the next tick sees the new columns, even with no live chunks.
+fn wave_boundaries() {
+    var level = Level.new(2, 2)
+    level.check_terrain = true
+    let west = ChunkPos { x: 0, z: 0 }
+    let east = ChunkPos { x: 64, z: 0 }
+    level.add_player(west, 1)
+    level.pump()
+    let first = level.wave_terrain()
+    var old = Box(Level.new(0, 0))
+    level.mob_view(mut old, first)
+    _ = level.wave_terrain()
+    check(level.terrain_builds == 1, "unchanged waves rebuilt terrain")
+    level.let_go_of_idle_terrain()
+    check(level.has_wave_terrain_for_test(), "a tick with waves lost its snapshot")
+    level.move_player(west, east, 1)
+    level.pump()
+    level.tick()
+    let next = level.wave_terrain()
+    var view = Box(Level.new(0, 0))
+    level.mob_view(mut view, next)
+    check(old.value.full(west) and not old.value.full(east), "a later tick changed the old worker's columns")
+    check(view.value.full(east) and not view.value.full(west), "a wave missed the player's new tickets")
+    level.let_go_of_idle_terrain()
+    _ = level.wave_terrain()
+    _ = level.wave_terrain()
+    check(level.terrain_builds == 1, "a quiet tick didn't share its first snapshot")
+    level.let_go_of_idle_terrain()
+    level.let_go_of_idle_terrain()
+    check(not level.has_wave_terrain_for_test(), "an idle level held the last wave's buckets")
+    _ = level.wave_terrain()
+    _ = level.mob_terrain(none)
+    check(level.terrain_builds == 2, "a fresh snapshot reused the previous wave")
+    check(not level.has_wave_terrain_for_test(), "a separate snapshot left an older base for dirty chunks")
+}
+
+// Adding or removing an unrelated column flushes all batched hopper clocks to
+// their tags. Both source chunks must reach the next wave even on cooldown ticks.
+fn hopper_columns(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = one_player(v, rsa, "cal1748-hoppers", "West", true, some(100))
+    var rig = made
+    let east = rig.join("East", some(200))
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    rig.server.check_mob_terrain(true)
+    rig.console("summon pig -8 -60 8 \{NoAI:1b\}")
+    rig.console("summon pig 1032 -60 8 \{NoAI:1b\}")
+    for x in [4, 20] {
+        rig.console("setblock {x} -60 4 barrel")
+        rig.console("setblock {x} -59 4 hopper[facing=down]")
+    }
+    rig.tick_n(12)
+    for x in [4, 20] {
+        rig.console("data merge block {x} -60 4 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:2\}]\}")
+        rig.console("data merge block {x} -59 4 \{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:5\}]\}")
+    }
+    rig.tick_n(3)
+    for (action, count, cooldown) in [("add", 4, 6), ("remove", 3, 5)] {
+        let (builds, _) = rig.server.mob_turn_cost(0)
+        check(builds > 0 and rig.server.mob_turn_width(0) == 2, "expected two mob owners during hopper cooldown")
+        // Block predicates read the live clock without flushing the batch.
+        for x in [4, 20] {
+            let result = answer(mut rig, "execute if block {x} -59 4 hopper\{TransferCooldown:{cooldown},Items:[\{Slot:0b,id:\"minecraft:stone\",count:{count}\}]\}")
+            if not result.contains("Test passed") {
+                let actual = answer(mut rig, "data get block {x} -59 4")
+                panic("hopper at {x} before forceload {action}: {actual}")
+            }
+        }
+        rig.console("forceload {action} 512 0")
+        rig.tick_n(8)
+        let loaded = answer(mut rig, "execute if loaded 512 -60 0").contains("passed")
+        check(loaded == (action == "add"), "forceload {action} didn't change the remote column")
+    }
+    stopped(mut rig)
 }
 
 // `CALCITE_CHECK_TERRAIN`: unset, empty and `0` are off, anything else on.
@@ -494,18 +572,27 @@ fn pending_promotion_between_waves(v: Vanilla, rsa: RsaKey, label: String, check
 
 pub fn main() {
     check_env_parsing()
+    wave_boundaries()
     let original = unsafe { workers() }
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     var outs = List<String>()
-    for threads in [1usize, 4usize] {
+    for (threads, live) in [(1usize, false), (4usize, false), (4usize, true)] {
         set_workers(threads)
-        let (made, _) = one_player(v, rsa, "cal1748-{threads}", "West", true, some(100))
+        let folder = if live { String("cal1748-live") } else { "cal1748-{threads}" }
+        let (made, _) = one_player(v, rsa, folder, "West", true, some(100))
         var rig = made
+        if live { rig.server.enable_live_actors() }
         let east = rig.join("East", some(200))
+        let before = rig.server.live_actor_turns()
         outs.push(split_waves(mut rig, east))
+        if live {
+            check(rig.server.live_actor_turns() > before, "the live actors ran no mob turns")
+        }
+        stopped(mut rig)
     }
     set_workers(original)
+    hopper_columns(v, rsa)
     let with_cat = reference_death_pitches(v, rsa, "cal1748-ref-cat", true)
     let without_cat = reference_death_pitches(v, rsa, "cal1748-ref-nocat", false)
     check(not with_cat.is_empty() and with_cat != without_cat, "reference death sound pitches didn't distinguish catalyst presence: with {with_cat}, without {without_cat}")
@@ -516,6 +603,9 @@ pub fn main() {
     pending_promotion_between_waves(v, rsa, "cal1748-b2-check", true)
     if outs[0] != outs[1] {
         panic("1 worker and 4 went other ways:\n{outs[0]}\n----\n{outs[1]}")
+    }
+    if outs[1] != outs[2] {
+        panic("live actors changed the split waves:\n{outs[1]}\n----\n{outs[2]}")
     }
     println(outs[0])
     println("ok")

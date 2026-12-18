@@ -190,7 +190,7 @@ pub struct Dragon {
     /// them, their object by entity ID and `object` (CAL-490); its strafe's charge toward its
     /// fireball, `fireballCharge`, and the way it flies round as it strafes,
     /// `holdingPatternClockwise`, its strafe's own, which no strafe's begin forgets (D619).
-    pub strafe_target: Follower? = none
+    pub strafe_target: Box<Follower>? = none
     pub fireball_charge: i32 = 0
     pub strafe_clockwise: bool = false
     /// What its wings' knockback and its head's and neck's hurt reach in its last tick with AI,
@@ -278,10 +278,12 @@ impl Dragon {
         if self.first_tick != other.first_tick or self.scan_time != other.scan_time or self.attack_ticks != other.attack_ticks or self.flame_ticks != other.flame_ticks or self.flame_count != other.flame_count or self.charge_time != other.charge_time {
             return false
         }
-        let same_strafe = match (self.strafe_target.copy(), other.strafe_target.copy()) {
-            (none, none) => true,
-            (some(a), some(b)) => a.id == b.id and a.x == b.x and a.y == b.y and a.z == b.z,
-            _ => false,
+        let same_strafe = if let a = self.strafe_target {
+            if let b = other.strafe_target {
+                a.value.id == b.value.id and a.value.x == b.value.x and a.value.y == b.value.y and a.value.z == b.value.z
+            } else { false }
+        } else {
+            other.strafe_target == none
         }
         if not same_strafe or self.fireball_charge != other.fireball_charge or self.strafe_clockwise != other.strafe_clockwise {
             return false

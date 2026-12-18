@@ -70,6 +70,75 @@ impl EntityTicking for Active {
     }
 }
 
+fn owner_players() {
+    var regions = EntityRegions()
+    for id in 1..5 {
+        regions.players.push(Follower { id: id, x: f64(id), y: 0.0, z: 0.0, eyes: 1.62f32, spectator: false, dead: false, riding: id == 1 })
+    }
+    regions.homes.insert(1, 1usize)
+    regions.homes.insert(2, 2usize)
+    regions.homes.insert(3, 1usize)
+    regions.homes.insert(4, 1usize)
+    regions.homes.insert(5, 1usize)
+    var now = List<Follower>()
+    for id in [5, 4, 1, 6] {
+        now.push(Follower { id: id, x: f64(id + 10), y: 0.0, z: 0.0, eyes: 1.62f32, spectator: false, dead: false, vx: -0.25 })
+    }
+    let seen = regions.followers(1, now)
+    check(seen.len() == 4 and seen[0].x == 11.0 and seen[1].x == 2.0 and seen[2].x == 14.0 and seen[3].x == 15.0, "a split turn lost the cut order, refreshed a remote player or kept a removed local player")
+    let remote = regions.followers(2, now)
+    check(seen[0].id == 1 and not seen[0].riding and seen[0].vx == -0.25, "the local turn missed a dismount and push")
+    check(remote[0].id == 1 and remote[0].riding and remote[0].vx == 0.0, "the other owner saw a dismount or push before the barrier")
+    let global = regions.followers(0, now)
+    check(global.len() == 5 and global[0].x == 1.0 and global[4].id == 6, "new player without a home was not appended to the global slot")
+    let empty = regions.followers(1, List<Follower>())
+    check(empty.len() == 1 and empty[0].id == 2, "an empty local list dropped a remote player")
+}
+
+// The second pair changes West's motion. The third must see the push locally
+// while East still sees West at the cut. Check every reused list against a fresh one.
+fn follower_waves(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-followers")
+    var rig = made
+    rig.server.enable_live_actors()
+    rig.server.check_entities(true)
+    rig.console("setblock 1028 -61 0 redstone_block")
+    rig.console("setblock 1028 -60 0 activator_rail[powered=true,shape=east_west]")
+    rig.tick()
+    for z in [4, 0, 8] {
+        rig.console("summon pig 0.7 -60 {z}.5 \{NoAI:1b\}")
+        rig.console("summon pig 1032 -60 {z}.5 \{NoAI:1b\}")
+    }
+    let before = rig.server.live_actor_turns()
+    rig.tick()
+    let turns = rig.server.live_actor_turns() - before
+    check(rig.server.mob_turn_width(0) == 2 and turns == 6, "expected three pairs of mob turns, got {turns} turns")
+    let west = rig.server.living_motion(0, players[0])!
+    let east = rig.server.living_motion(0, players[1])!
+    check(west.3 < 0.0 and west.5 == 0.0 and east.3 == 0.0 and east.5 == 0.0, "unexpected player motion after the push: {west}, {east}")
+
+    // The rider keeps these turns on the coordinator. The rail ejects
+    // East this tick, and the next tick can dispatch all five pairs again.
+    rig.console(#"summon minecart 1028.5 -59.9 0.5 {Tags:["seat"]}"#)
+    rig.console("ride East mount @e[tag=seat,limit=1]")
+    let cart = tagged(rig, "seat").id
+    check(rig.server.living_turn(0, players[1])!.3 == some(cart), "East did not board the cart")
+    for z in [10, 12] {
+        for x in [1, 1032] {
+            rig.console("summon pig {x} -60 {z}.5 \{NoAI:1b\}")
+        }
+    }
+    let boarded = rig.server.live_actor_turns()
+    rig.tick()
+    let after_cart = rig.server.live_actor_turns()
+    check(after_cart == boarded, "the worker saw an outstanding player ride")
+    check(rig.server.living_turn(0, players[1])!.3 == none, "the powered rail did not eject East")
+    rig.tick()
+    let resumed = rig.server.live_actor_turns() - after_cart
+    check(resumed == 10, "expected five pairs after dismount, got {resumed} turns")
+    stopped(mut rig)
+}
+
 fn lineage(tape: bool) {
     var base = TapedRandom.new(7919)
     if tape {
@@ -182,7 +251,13 @@ fn markers() {
     }
     list.migrate(homes, 8)
     list.begin_tick()
+    check(not list.owners_have_work_before(0), "marker entered at the first player cut")
+    check(list.owners_have_work_before(1), "missed the first owner's marker")
+    list.tick_props(127, Active())
+    check(not list.owners_have_work_before(127), "repeated an earlier marker")
+    check(list.owners_have_work_before(128), "missed the last owner's marker")
     list.tick_props(128, Active())
+    check(not list.owners_have_work_before(128), "completed marker still due at player cut")
     for k in 0usize..8 {
         list.begin_owner(k)
         check(list.next_up(128) == none, "completed marker still queued")
@@ -3090,6 +3165,7 @@ pub fn shooter_cases(v: Vanilla, rsa: RsaKey) {
 }
 
 pub fn main() {
+    owner_players()
     let original = unsafe { workers() }
     if variable("CAL1580_ENTITY_BENCH") != none {
         let v = load_vanilla_data()
@@ -3127,6 +3203,7 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    follower_waves(v, rsa)
     crossing_mobs(v, rsa)
     dimension_pearls(v, rsa)
     pending_impacts(v, rsa, true)

@@ -206,7 +206,17 @@ impl RandomSource for TapedRandom {
     }
 
     fn next_int_below(mut self, bound: i32) -> i32 {
-        return bits_int_below(mut self, bound)
+        if self.on { return bits_int_below(mut self, bound) }
+        // Natural spawning draws four offsets per step and two columns per pack.
+        // Keep the same 31-bit draws, including rejection at the end of a partial run.
+        if bound == 6 {
+            loop {
+                let sample = self.random.next(31)
+                if sample < 2147483646 { return sample % 6 }
+            }
+        }
+        if bound == 16 { return self.random.next(31) >> 27 }
+        return self.random.next_int_below(bound)
     }
 
     fn next_long(mut self) -> i64 {
@@ -218,10 +228,12 @@ impl RandomSource for TapedRandom {
     }
 
     fn next_float(mut self) -> f32 {
+        if not self.on { return self.random.next_float() }
         return bits_float(mut self)
     }
 
     fn next_double(mut self) -> f64 {
+        if not self.on { return self.random.next_double() }
         return bits_double(mut self)
     }
 

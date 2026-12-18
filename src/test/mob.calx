@@ -63,7 +63,7 @@ import world.lodestone.{with_component}
 import world.modes.{Difficulty}
 import world.dragon.{CHARGING_PLAYER, HOLDING_PATTERN, STRAFE_PLAYER}
 import world.goals.{DoorGoal, Goal}
-import world.mob.{held_owner, MobOrder, WANDERING_TRADER, AXOLOTL, Hatch, HOGLIN, TURTLE, PANDA, DOLPHIN, BREEZE, FROG, CREAKING, PARROT, brain_targeted, BABY_START_AGE, GHAST, POLAR_BEAR, ZOMBIFIED_PIGLIN, PIGLIN, COPPER_GOLEM, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAMEL_HUSK, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, HUSK, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, VINDICATOR, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, brain_read, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF, ARMADILLO, GOAT, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, SULFUR_CUBE, TADPOLE, SQUID, SNIFFER, goat_horn_of, OMINOUS_LAYERS, is_ominous_banner, ominous_banner, kept_stack_item, raiders_tagged}
+import world.mob.{held_owner, MobOrder, WITHER_BOSS, WakeCtx, WANDERING_TRADER, AXOLOTL, Hatch, HOGLIN, TURTLE, PANDA, DOLPHIN, BREEZE, FROG, CREAKING, PARROT, brain_targeted, BABY_START_AGE, GHAST, POLAR_BEAR, ZOMBIFIED_PIGLIN, PIGLIN, COPPER_GOLEM, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAMEL_HUSK, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, HUSK, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, VINDICATOR, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, brain_read, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF, ARMADILLO, GOAT, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, SULFUR_CUBE, TADPOLE, SQUID, SNIFFER, goat_horn_of, OMINOUS_LAYERS, is_ominous_banner, ominous_banner, kept_stack_item, raiders_tagged}
 import world.leash.{Held, Leash}
 import world.be_components.{no_lock}
 import world.boat.{Boat}
@@ -3364,6 +3364,67 @@ impl Wearing for Patched {
     }
 }
 
+// Run just the part of the tick that can chew. Clear the goals so the only
+// random draw before eating is the one for the chewing sound and event.
+fn fox_food_step(s: Setup, fox: mut Mob) -> bool {
+    var w = World { stone: f_state(s.f, "minecraft:stone") }
+    var ctx = WakeCtx<World, bool> { cache: PathTypeCache(), destroy_on_leave: false, leave_bed: none }
+    var rows = false
+    var sounds = List<EntitySound>()
+    fox.clear_live_ai_selectors()
+    _ = fox.tick_thinking_on(s.lf, s.f, s.m, mut w, Patched {}, List<Follower>(), -64, mut sounds, mut rows, mut ctx)
+    var chewed = false
+    for e in fox.living.shown {
+        if let Shown.Event(n) = e {
+            if n == 45i8 { chewed = true }
+        }
+    }
+    check(chewed == sounds.any(|e| e.sound == "entity.fox.eat"), "a fox's chewing sound and event disagreed")
+    return chewed
+}
+
+fn fox_eating_window(s: Setup) {
+    let food = parse("\{id:\"minecraft:sweet_berries\",count:1,components:\{\"minecraft:food\":\{nutrition:2,saturation:0.4f\},\"minecraft:consumable\":\{\}\}\}")!
+    for prior in [559, 560, 599, 600] {
+        var fox = animal(s, FOX, "fox", 7, 155)
+        fox.living.body.on_ground = true
+        fox.living.equipment[0] = some(food.copy())
+        fox.fox.since_eaten = prior
+        // A raw seed of zero draws zero on the first nextFloat.
+        var expected = LegacyRandom.from_raw(0)
+        fox.living.body.random = expected
+        let chew = prior == 560 or prior == 599
+        if chew { _ = expected.next_float() }
+        check(fox_food_step(s, mut fox) == chew, "a fox chewed outside ticks 561 through 600 or missed its draw")
+        if prior == 600 {
+            check(fox.fox.since_eaten == 0 and fox.living.equipment[0] == none, "a fox missed its meal at tick 601")
+        } else {
+            check(fox.fox.since_eaten == prior + 1 and fox.living.equipment[0] != none, "a fox ate early")
+            check(fox.living.body.random.raw_seed() == expected.raw_seed(), "a fox's chewing draw changed")
+        }
+    }
+    for reason in ["airborne", "asleep", "target", "missing_consumable", "missing_food"] {
+        var fox = animal(s, FOX, "fox", 7, 155)
+        fox.living.body.on_ground = reason != "airborne"
+        if reason == "asleep" { fox.living.data.set(OWN + 1, Value.Byte(32i8)) }
+        if reason == "target" { fox.target = some(50) }
+        let held = match reason {
+            "missing_consumable" => parse("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:food\":\{\}\}\}")!,
+            "missing_food" => parse("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:consumable\":\{\}\}\}")!,
+            _ => food.copy(),
+        }
+        fox.living.equipment[0] = some(held.copy())
+        fox.fox.since_eaten = 600
+        check(not fox_food_step(s, mut fox), "a fox chewed while unable to eat")
+        assert(fox.fox.since_eaten == 601 and fox.living.equipment[0] == some(held), "a fox ate despite {reason}")
+        if reason == "missing_consumable" {
+            fox.living.equipment[0] = some(food.copy())
+            _ = fox_food_step(s, mut fox)
+            check(fox.fox.since_eaten == 0 and fox.living.equipment[0] == none, "a fox ignored the new food in its mouth")
+        }
+    }
+}
+
 // A fox eating food whose potion contents are instant, `PotionContents.applyToLivingEntity`
 // (CAL-676): instant damage hurts it by 6, `magic`, as its own tick's hurt, its damage event shown;
 // instant health heals it by 4 doubled for each level, from 2 to its most, 10; saturation does
@@ -4067,6 +4128,20 @@ fn spears(s: Setup) {
     zombie.living.start_using_kinetic(0, spear, 0)
     check(zombie.living.using_item(), "a zombie with a spear didn't use it")
     check(zombie.living.updating_using(0) == some(72000) and zombie.living.updating_using(0) == some(71999), "a spear's use isn't 72000 ticks, each seen as it ticks")
+    // Stop where the level takes the pending attack, before the rest of the mob's tick.
+    var w = World { stone: f_state(s.f, "minecraft:stone") }
+    var ctx = WakeCtx<World, bool> { cache: PathTypeCache(), destroy_on_leave: false, leave_bed: none }
+    var rows = false
+    var sounds = List<EntitySound>()
+    for used in 2..=spear.delay {
+        _ = zombie.tick_using_to_air(s.lf, s.f, s.m, s.t, mut w, Sizes {}, List<Follower>(), -64, false, mut sounds, mut rows, mut ctx)
+        zombie.tick_using_on(s.lf, s.f, s.m, mut w, Sizes {}, List<Follower>(), -64, mut sounds, mut rows, mut ctx)
+        check((zombie.stab_due != none) == (used == spear.delay), "the spear's attack was due at the wrong tick")
+    }
+    let frozen = zombie.frozen_copy()
+    let due = zombie.stab_due.take() else panic("missing spear attack")
+    check(due.value.ticks == 0 and due.value.kinetic == spear, "wrong first spear attack")
+    check(zombie.stab_due == none and frozen.stab_due!.value == due.value, "taking a spear attack changed the frozen mob")
     check(not zombie.living.stabbed_lately(9, 100, 10) and zombie.living.stabbed_lately(9, 109, 10), "an entity a spear hit isn't spared for its contact cooldown")
     check(not zombie.living.stabbed_lately(9, 110, 10) and zombie.living.stabbed_lately(9, 119, 10), "an entity a spear hit isn't hit again after its contact cooldown")
     zombie.living.stop_using(0)
@@ -4600,6 +4675,7 @@ pub fn main() {
     leash_away(s)
     riding_with(s)
     collisions_riding_with(s)
+    fox_eating_window(s)
     fox_instant(s)
     crammed_sleeper(s)
     boat_knots(s)
@@ -4608,6 +4684,7 @@ pub fn main() {
     hook_owner_away(s)
     wolf_credit(s)
     named_death(s)
+    wither_names(s)
     hurt_awake(s)
     fears_zoglins(s)
     search_budgets(s)
@@ -5204,7 +5281,7 @@ fn named_death(s: Setup) {
     var told = String()
     for named in [true, false] {
         var zombie = animal(s, ZOMBIE, "zombie", 7, 155)
-        check(zombie.living.combat != none, "a zombie keeps no combat tracker")
+        check(zombie.living.copy_combat() != none, "a zombie keeps no combat tracker")
         if named {
             zombie.living.body.extras.insert(String("CustomName"), Tag.Str(String("Bob")))
         }
@@ -5222,6 +5299,18 @@ fn named_death(s: Setup) {
     }
     check(told == "true 5 true; false 0 true; ", "a named zombie's death has no combat tracker")
     println("named death: its tracker kept")
+}
+
+fn wither_names(s: Setup) {
+    var boss = animal(s, WITHER_BOSS, "wither", 8, 156)
+    check(not boss.bar_named(), "unnamed wither sent a redundant name")
+    boss.living.body.extras.insert(String("CustomName"), Tag.Str(String("Ash")))
+    check(boss.bar_named(), "first name did not update the bar")
+    let before = boss.living.body.bar_name.copy()
+    boss.living.body.extras.insert(String("CustomName"), Tag.Str(String("Ash")))
+    check(not boss.bar_named() and boss.living.body.bar_name == before, "same name sent twice")
+    boss.living.body.extras.insert(String("CustomName"), Tag.Str(String("Ember")))
+    check(boss.bar_named() and boss.living.body.bar_name != before, "rename lost")
 }
 
 // A villager fears a zoglin 9 off, within its 10 of `VillagerHostilesSensor`'s distances, its

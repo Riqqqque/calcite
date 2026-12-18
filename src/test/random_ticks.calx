@@ -26,6 +26,7 @@ import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
 import world.pos.{ChunkPos}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, TickPlace}
+import world.state_shapes.{StateRow}
 import world.tickets.{TicketType}
 import world.vibrations.{Carried}
 import worldgen.facts.{Facts}
@@ -350,6 +351,16 @@ fn scan_random_ticks_unmasked_parity() {
     _ = chunk.set_block(table, 7, -12, 4, budding)
     // Section 6 (y=32..47): single ticking block that will toggle between ticking and non-ticking states.
     _ = chunk.set_block(table, 9, 35, 10, leaves_decay)
+    // Section 7 exceeds the compact palette. Check every local index before
+    // comparing the selected rolls and the final random state.
+    let pattern = [stone, dirt, grass, lava, leaves_decay, leaves_persist, farmland_dry, farmland_wet, budding, amethyst]
+    for i in 0..4096 {
+        _ = chunk.set_block(table, i & 15, 48 + (i >> 8), (i >> 4) & 15, pattern[usize.wrap(i) % pattern.len()])
+    }
+    let wide_section = chunk.section(7usize)
+    for i in 0..4096 {
+        assert(wide_section.block(i & 15, i >> 8, (i >> 4) & 15) == pattern[usize.wrap(i) % pattern.len()])
+    }
 
     let seeds: List<i32> = [0, -123456789, 2147483647, 42, 999991]
     let speeds: List<i32> = [1, 3, 7]
@@ -430,10 +441,76 @@ fn scan_random_ticks_dynamic_mask() {
     println("ok 2 scan_random_ticks dynamic mask")
 }
 
+fn scan_random_ticks_sparse_groups() {
+    let f = make_facts()
+    let table = motion_table()
+    let grass = named(f, "grass_block")
+    let lava = named(f, "lava")
+    let stone = named(f, "stone")
+    var random = BlockRandom { value: 0 }
+    let (x0, y0, z0) = random.next_pos(0, 0, 0, 15)
+    let (x1, y1, z1) = random.next_pos(0, 0, 0, 15)
+    let after_second = random.value
+    let (x2, y2, z2) = random.next_pos(0, 0, 0, 15)
+
+    // The first roll misses, the second hits lava. The callback places grass
+    // in a previously clear group in time for the third roll of this section.
+    var sec = Section.new(table, 0u32)
+    _ = sec.set_block(table, x1, y1, z1, lava)
+    var lower = sec.copy()
+    _ = lower.set_block(table, (x1 + 1) & 15, y1, z1, stone)
+    _ = lower.set_block(table, (x1 + 2) & 15, y1, z1, named(f, "shulker_box"))
+    var upper = sec.copy()
+    _ = upper.set_block(table, x2, y2, z2, grass)
+    var split = Chunk.of_with_empty(-16, [some(lower), none, some(upper)], [0u32, 0u32, 0u32], table)
+    check_bool(split.known_conductor(x1, y1 - 16, z1) == none, "a live block entity must use the conductor check")
+    assert_scan_matches_unmasked(split, table, [0, -1, 7, 99], [1, 2, 3, 8])
+    _ = split.set_block(table, x1, y1 - 16, z1, stone)
+    assert_scan_matches_unmasked(split, table, [0, -1, 7, 99], [1, 2, 3, 8])
+
+    var chunk = Chunk.of_with_empty(-16, [some(sec), none], [0u32, 0u32], table)
+    chunk.share()
+    let before = chunk.without_packed()
+    let (rv, hit, roll, _, _, _, st, _) = chunk.scan_random_ticks(table, 0usize, 0, 3, 0)
+    check_bool(rv == after_second and hit == 0usize and roll == 1 and st == lava, "sparse fluid tick after a missed roll")
+    _ = chunk.set_block(table, x1, y1 - 16, z1, stone)
+    _ = chunk.set_block(table, x2, y2 - 16, z2, grass)
+    let (end, sec2, roll2, _, _, _, st2, _) = chunk.scan_random_ticks(table, 0usize, 2, 3, rv)
+    check_bool(end == random.value and sec2 == 0usize and roll2 == 2 and st2 == grass, "new ticking group must be visible on resume")
+    let (old_end, _, old_roll, _, _, _, _, _) = before.scan_random_ticks(table, 0usize, 2, 3, rv)
+    check_bool(old_end == end and old_roll == -1, "shared copy must still miss the third roll")
+    assert_scan_matches_unmasked(chunk, table, [0, -123456789, 2147483647], [0, 1, 3, 17])
+
+    // Keep every custom state eligible for a lookup, even if the table used
+    // to construct the section or to place the block did not mark it ticking.
+    let extra = table.len()
+    let quiet = table.with_states([extra], [table.flags(stone)], [true], [StateRow { template: stone, collision: none, outline: none }])
+    let active = table.with_states([extra], [table.flags(grass)], [true], [StateRow { template: grass, collision: none, outline: none }])
+    var indexed = before.without_packed()
+    _ = indexed.set_block(quiet, x0, y0 - 16, z0, extra)
+    assert_scan_matches_unmasked(indexed, active, [0], [1, 2, 3])
+    var replaced = before.without_packed()
+    _ = replaced.set_block(table, x1, y1 - 16, z1, grass)
+    assert_scan_matches_unmasked(replaced, table, [0], [1, 2, 3])
+    _ = replaced.set_block(table, x0, y0 - 16, z0, lava)
+    assert_scan_matches_unmasked(replaced, table, [0], [1, 2, 3])
+    var mixed = Section.new(quiet, 0u32)
+    _ = mixed.set_block(quiet, x0, y0, z0, extra)
+    _ = mixed.set_block(quiet, x1, y1, z1, lava)
+    var custom = Chunk.of_with_empty(0, [some(mixed)], [0u32], quiet)
+    _ = custom.set_block(quiet, x2, y2, z2, extra)
+    assert_scan_matches_unmasked(custom, quiet, [0], [1, 2, 3])
+    assert_scan_matches_unmasked(custom, active, [0], [1, 2, 3])
+    custom.recount(active)
+    assert_scan_matches_unmasked(custom, active, [0], [1, 2, 3])
+    println("ok sparse random tick groups")
+}
+
 // Verifies `TapedRandom.next_int_below_48` matches `LegacyRandom.next_int_below(48)` and generic
 // `TapedRandom.next_int_below(48)` on every draw, including a known raw seed that forces the
 // rejection-sampling branch on its very first step.
 fn next_int_below_48_parity() {
+    mixed_draws()
     // Constructed via modular inverse of 0x5DEECE66D mod 2^48 so step 1 yields sample=2147483630,
     // where sample - (sample % 48) + 47 overflows i32 negative and must reject.
     let reject_raw: i64 = 108816619039782
@@ -780,10 +857,58 @@ fn precipitate_resolved_parity() {
     println("ok 4 precipitate_resolved parity (live, saved, flat x warm/cold clear, snow, rain)")
 }
 
+fn mixed_draws() {
+    // Last accepted 31-bit value at bound 6, then both rejected values.
+    for raw in [64431386536617i64, 266286910286505i64, 186667457325737i64] {
+        var vanilla = LegacyRandom.from_raw(raw)
+        var plain = TapedRandom.new(0)
+        plain.set_raw_seed_untaped(raw)
+        var tape = TapedRandom.new(0)
+        tape.set_raw_seed_untaped(raw)
+        tape.tape(String("source"))
+        for bound in [6, 16, 6, 6] {
+            let expected = vanilla.next_int_below(bound)
+            check_bool(plain.next_int_below(bound) == expected and tape.next_int_below(bound) == expected, "spawn draw near rejection")
+            check_bool(plain.raw_seed_if_untaped() == some(vanilla.raw_seed()) and tape.given_back().seed == vanilla.raw_seed(), "spawn draw count")
+        }
+    }
+    var trace = TapedRandom.new(0)
+    trace.tape(String("draws"))
+    _ = trace.next_int_below(16)
+    _ = trace.next_float()
+    _ = trace.next_double()
+    check_bool(trace.take_lines() == "draws 0 31 1569741360\ndraws 0 24 13949265\ndraws 0 26 16142125\ndraws 0 27 81382277\n", "recorded draws")
+    for seed in [0i64, -1i64, 3845021i64] {
+        var original = LegacyRandom.new(seed)
+        var random = TapedRandom.new(seed)
+        var recorded = TapedRandom.new(seed)
+        recorded.tape(String("draws"))
+        for _ in 0..91 {
+            for bound in [1, 6, 16, 48, 384, 1073741825] {
+                let n = original.next_int_below(bound)
+                check_bool(random.next_int_below(bound) == n and recorded.next_int_below(bound) == n, "mixed bounds")
+            }
+            let a = original.next_float()
+            let b = original.next_double()
+            let c = original.next_gaussian()
+            check_bool(random.next_float() == a and recorded.next_float() == a, "mixed float")
+            check_bool(random.next_double() == b and recorded.next_double() == b, "mixed double")
+            check_bool(random.next_gaussian() == c and recorded.next_gaussian() == c, "cached gaussian")
+            check_bool(random.raw_seed_if_untaped() == some(original.raw_seed()), "state after mixed draws")
+        }
+        let before = random.given_back()
+        check_bool(before.lines.is_empty(), "recording without a tape")
+        random.tape(String("draws"))
+        let next = original.next_int_below(6)
+        check_bool(random.next_int_below(6) == next and not random.given_back().lines.is_empty(), "starting the tape late")
+    }
+}
+
 pub fn main() {
     block_random()
     scan_random_ticks_unmasked_parity()
     scan_random_ticks_dynamic_mask()
+    scan_random_ticks_sparse_groups()
     next_int_below_48_parity()
     precipitate_resolved_parity()
     println("ok")

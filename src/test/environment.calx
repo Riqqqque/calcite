@@ -161,14 +161,39 @@ fn level_sky() {
     check("{world.dims[end].sky_darken} {world.dims[end].bright_outside()} {world.dims[end].dark_outside()}", "0 false false")
 }
 
+fn check_biome_sets(env: Environment, biomes: List<Tag>) {
+    for attr in [bed_rule(), straw_bed_rule(), sky_light_level()] {
+        var expected = false
+        for biome in biomes {
+            if env.sets(attr, biome) {
+                expected = true
+                break
+            }
+        }
+        check("{env.any_biome_sets(attr, biomes)}", "{expected}")
+    }
+}
+
 // The bed rules (D574): the Nether's, as its type sets them, a bed that explodes as it's used and
 // can't be slept in or set the spawn; the Overworld's defaults, a bed that sets the spawn and is
 // slept in when it's dark, a straw bed that's slept in when it's dark, never sets it, and goes as
 // it's left; and a biome's rule, which goes after its type's.
 fn bed_rules() {
+    let keep = compound([(String("destroy_on_leave"), Tag.Byte(0i8))])
+    let destroy = compound([(String("destroy_on_leave"), Tag.Byte(-1i8)), (String("error_message"), Tag.Str(String("leave")))])
+    let wrong_type = compound([(String("destroy_on_leave"), Tag.Int(1))])
+    check("{BedRule.destroyed_on_leave(Tag.End, true)} {BedRule.destroyed_on_leave(Tag.End, false)} {BedRule.destroyed_on_leave(compound([]), true)}", "true false false")
+    check("{BedRule.destroyed_on_leave(keep, true)} {BedRule.destroyed_on_leave(destroy, true)} {BedRule.destroyed_on_leave(wrong_type, true)}", "false true false")
     let nether_rule = compound([(String("can_sleep"), Tag.Str(String("never"))), (String("can_set_spawn"), Tag.Str(String("never"))), (String("destroy_on_use"), Tag.Byte(1i8))])
     let attributes = compound([(String("minecraft:gameplay/bed_rule"), nether_rule.copy())])
     var env = Environment.build(attributes, [], clock_names(), false)
+    check_biome_sets(env, [])
+    var biomes: Shared<List<Tag>> = Shared([Tag.End, compound([]), attributes.copy()])
+    check_biome_sets(env, biomes.value)
+    // A registry replacement can change the affected attributes without
+    // changing the number of biomes.
+    biomes = Shared([compound([(String("minecraft:gameplay/straw_bed_rule"), keep.copy())]), Tag.Int(0), Tag.End])
+    check_biome_sets(env, biomes.value)
     let nether = BedRule.of(env.rule_of(env.value(bed_rule(), at(0), 0.0f32, 0.0f32)), false)
     check("{nether.may_sleep(true)} {nether.may_set_spawn(true)} {nether.destroy_on_use} {nether.destroy_on_leave} {nether.error_message == none}", "false false true false true")
     var plain = Environment.build(Tag.End, [], clock_names(), false)

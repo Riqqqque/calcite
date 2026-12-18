@@ -23,12 +23,12 @@ import server.play.{block_states}
 import world.attributes.{Wearing, slot_names}
 import world.body.{BodyFacts, EntitySound}
 import world.collision.{Aabb, CollisionBlocks}
-import world.entities.{Entities, EntityTicking, StackSizes}
+import world.entities.{Entities, EntityTicking, MobClaims, StackSizes}
 import world.experience_orb.{Follower}
-import world.inside.{GatewayExit, Gateways, Rain}
-import world.living.{LivingFacts, Warding}
+import world.inside.{GatewayExit, Gateways, PortalProcess, Rain}
+import world.living.{ArmorStand, LivingFacts, Warding}
 import world.loot.{LocatedEntry, Loot, LootParams, location_entries, piercing_entries, tick_entries}
-import world.mob.{Mob, MobLight, ZOMBIE}
+import world.mob.{CREAKING, Mob, MobLight, ZOMBIE}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
 import world.pos.{BlockPos}
@@ -460,4 +460,50 @@ fn tick_effects_worn(loot: Loot, lf: LivingFacts, mf: MobFacts) {
     check(es.mob_wears_enchanted(2, items) and not es.mob_wears_effects(2, items, "minecraft:tick"), "a mob with sharpness and protection has none")
     check(es.mob_wears_effects(3, items, "minecraft:tick"), "a mob with soul speed boots has them")
     check(not es.mob_wears_effects(99, items, "minecraft:tick"), "no mob has none")
+
+    var stand = ArmorStand.new(lf, 1u32, 4, 4i64, -16.5, 64.0, -0.5)
+    stand.living.equipment[2] = some(enchanted("diamond_boots", [String("minecraft:soul_speed")]))
+    var riding = ArmorStand.new(lf, 1u32, 5, 5i64, 1.5, 64.0, 0.5)
+    riding.living.equipment[2] = stand.living.equipment[2].copy()
+    riding.living.body.vehicle = some(1)
+    es.add_stand(stand)
+    es.add_stand(riding)
+    var portal = Mob.made(lf, mf, ZOMBIE, 1u32, 6, 6i64, -16.5, 64.0, -0.5)
+    portal.living.body.portal_process = some(PortalProcess { x: -17, y: 64, z: -1 })
+    es.add_mob(portal)
+    es.add_mob(Mob.made(lf, mf, CREAKING, 1u32, 7, 7i64, 16.0, 64.0, 0.0))
+    for frozen in [false, true] {
+        es.frozen = frozen
+        for id in 1..9 {
+            let unfrozen = not frozen or es.carries_a_player(id)
+            let effects = unfrozen and es.has_equipment(id) and (es.is_mob(id) or es.is_stand(id)) and not es.is_riding(id) and es.mob_wears_effects(id, items, "minecraft:tick")
+            let separate = es.may_enter_portal(id) or es.is_species(id, CREAKING) or es.ai_called(id) or effects
+            let (slow, sample) = es.fast_tick_info(id, items, true)
+            check(slow == separate, "which turns run individually")
+            if separate {
+                check(sample == none, "individual turn primes its own reads")
+            } else {
+                check(sample == es.type_and_chunk(id), "profiled tick place")
+            }
+            let (plain, place) = es.fast_tick_info(id, items, false)
+            check(plain == slow, "profiling left the turn unchanged")
+            if let (_, x, z) = sample {
+                check(place == some((-1, x, z)), "unprofiled tick still primes the chunk")
+            } else {
+                check(place == none, "no chunk to prime")
+            }
+        }
+    }
+    check(es.frozen and es.seat_player(20, (20, 20), 3, true), "seat a player while ticks are frozen")
+    let (carrying, _) = es.fast_tick_info(3, items, false)
+    check(es.carries_a_player(3) and carrying, "a player's mount still runs its soul speed effects")
+    es.claim_mobs([(ZOMBIE, MobClaims { handles: [7u64] })], 1)
+    let (claimed, _) = es.fast_tick_info(1, items, false)
+    check(es.ai_called(1) and claimed, "a bare mob with a plugin turn still runs individually")
+    es.claim_mobs([(ZOMBIE, MobClaims { handles: [9u64], replaced: true })], 1)
+    let (replaced, _) = es.fast_tick_info(1, items, false)
+    check(es.ai_called(1) and replaced, "a replacement runs individually too")
+    es.claim_mobs([], 1)
+    let (released, _) = es.fast_tick_info(1, items, false)
+    check(not es.ai_called(1) and not released, "a released mob returns to the ordinary tick path")
 }

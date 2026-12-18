@@ -36,8 +36,9 @@ import world.experience_orb.{Follower}
 import world.entity_data.{CROUCHING, HEAD_POSE, INVISIBLE_FLAG, SHARED_FLAGS, SLEEPING_POS, STAND_FLAGS, STANDING, armor_stand_data}
 import world.item_tracker.{Sent, Tracker, pack_degrees}
 import world.inside.{BlockEffect, Collector, fluid_effects, inside_blocks, Movement, Rain, GatewayExit, Gateways}
-import world.living.{ArmorStand, Living, LivingFacts, Shown, Stepped, Warding, icon_tag, modified_friction, read_icon}
+import world.living.{ArmorStand, Living, LivingFacts, Shown, Stepped, Warding, icon_tag, modified_friction, read_icon, same_worn, use_vibrates}
 import world.loot.{LootParams}
+import world.menu.{same_stack}
 import world.mob.{MobLight}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
@@ -1334,7 +1335,49 @@ fn freeze_types(s: Setup) {
     a.living.kind = type_named("zombie")
     check(not a.living.can_freeze(packed), "a zombie froze where the tag has it")
 }
+fn equipment_changes(s: Setup) {
+    var l = stand(s, 61, 0.5, 1.0, 0.5).living
+    let bow = snbt(#"{id:"minecraft:bow",count:1,components:{"minecraft:damage":5}}"#)
+    let helmet = snbt(#"{id:"minecraft:iron_helmet",count:1}"#)
+    l.equipment[0] = some(bow.copy())
+    l.detect_equipment(Helmets {}, 1)
+    l.detect_equipment(Helmets {}, 2)
+    let before = l.copy()
+    l.equipment[0] = none
+    l.equipment[1] = some(bow.copy())
+    l.equipment[5] = some(helmet.copy())
+    l.detect_equipment(Helmets {}, 3)
+    l.equipment[1] = none
+    check(l.last_worn(0) == none and same_stack(l.last_worn(1), some(bow.copy())), "hand swap not remembered")
+    check(l.shown.len() == 3 and l.shown_after == [1usize, 3usize, 3usize], "unchanged equipment or swap order")
+    let swapped = l.copy()
+    let Shown.Worn(first) = swapped.shown[0] else panic("no initial equipment")
+    let Shown.Event(event) = swapped.shown[1] else panic("no hand swap")
+    let Shown.Worn(rest) = swapped.shown[2] else panic("no other equipment")
+    let (hand, held) = first[0].copy()
+    let (slot, armor) = rest[0].copy()
+    check(first.len() == 1 and hand == 0 and same_stack(held, some(bow.copy())), "first hand changed after the swap")
+    check(event == 55i8 and rest.len() == 1 and slot == 5 and same_stack(armor, some(helmet.copy())), "swapped hands sent as slots")
+    l.detect_equipment(Helmets {}, 4)
+    check(l.last_worn(1) == none and same_stack(l.last_worn(5), some(helmet)), "equipment removal changed other slots")
+    check(same_stack(before.last_worn(0), some(bow.copy())) and before.last_worn(1) == none and before.last_worn(5) == none, "swap changed an earlier snapshot")
+    check(same_stack(swapped.last_worn(1), some(bow)), "removal changed an earlier snapshot")
+}
+
+fn compare_worn() {
+    let bow = snbt(#"{id:"minecraft:bow",count:1,components:{"minecraft:damage":5}}"#)
+    let other = snbt(#"{id:"minecraft:bow",count:1,components:{"minecraft:damage":6}}"#)
+    let worn: List<Tag?> = [some(bow.copy())]
+    let padded: List<Tag?> = [some(bow.copy()), none, some(Tag.Int(3)), some(snbt(#"{id:"minecraft:air",count:0}"#))]
+    check(same_worn(worn, padded) and same_worn(padded, worn), "empty slots past the end")
+    check(not same_worn(worn, [some(other)]), "different component patches")
+    check(not same_worn([], worn) and not same_worn(worn, []), "equipment past the end")
+    check(use_vibrates(some(bow)) and not use_vibrates(some(Tag.Int(1))), "using a bow or a malformed stack")
+    check(not use_vibrates(some(snbt(#"{id:"minecraft:bow",components:{"!minecraft:use_effects":{}}}"#))), "removed use effects")
+}
+
 pub fn main() {
+    compare_worn()
     let f = facts()
     let m = MovementStates.new(f)
     let t = BodyFacts.new(f)
@@ -1371,6 +1414,7 @@ pub fn main() {
     eyes_scaled(s)
     dry_sections(s)
     equipped_first_tick(s)
+    equipment_changes(s)
     freeze_wearables(s)
     freeze_types(s)
     movement_28_living(s)

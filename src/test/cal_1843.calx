@@ -642,6 +642,26 @@ fn direct_near(players: List<SpawnerPlayer>, far: i32, p: usize, cx: i32, cz: i3
 }
 
 fn test_differential_cap_masks_vs_direct_local_counts() {
+    var players: List<SpawnerPlayer> = [
+        mock_player(8.0, 8.0, false),
+        mock_player(136.0, 8.0, false),
+        mock_player(8.0, 136.0, false),
+        mock_player(8.0, 8.0, true),
+        mock_player(264.0, 264.0, false),
+    ]
+    check_local_counts(players)
+    // Nine non-spectators use the flat grid. The 128-block spacing leaves
+    // empty cells between occupied ones on both axes, including across zero.
+    players.push(mock_player(-120.0, 8.0, false))
+    players.push(mock_player(-120.0, 136.0, false))
+    players.push(mock_player(136.0, 136.0, false))
+    players.push(mock_player(264.0, 8.0, false))
+    players.push(mock_player(8.0, 264.0, false))
+    check_local_counts(players)
+    println("ok 7 independent differential cap-mask oracle vs direct per-player counts (420 steps per layout, 7 categories)")
+}
+
+fn check_local_counts(players: List<SpawnerPlayer>) {
     // Independent differential oracle (N3): maintains direct per-player local mob counts without
     // sharing any `SpawnState` cap-mask state and checks every mask, span, and category query
     // across 7 spawning categories, overlapping/disjoint players, spectators, and boundary chunks.
@@ -649,13 +669,6 @@ fn test_differential_cap_masks_vs_direct_local_counts() {
     let far = 14
     var level = MockLevel { far: far }
     let mobs = empty_mobs()
-    let players: List<SpawnerPlayer> = [
-        mock_player(8.0, 8.0, false),
-        mock_player(136.0, 8.0, false),
-        mock_player(8.0, 136.0, false),
-        mock_player(8.0, 8.0, true),
-        mock_player(264.0, 264.0, false),
-    ]
     let np = players.len()
     let nc = 8usize
     var direct = List<i32>()
@@ -742,7 +755,6 @@ fn test_differential_cap_masks_vs_direct_local_counts() {
         }
     }
     assert(state.local_counts_for_test() == direct, "direct per-player local counts must match SpawnState.local exactly")
-    println("ok 7 independent differential cap-mask oracle vs direct per-player counts (420 steps, 7 categories)")
 }
 
 pub fn main() {

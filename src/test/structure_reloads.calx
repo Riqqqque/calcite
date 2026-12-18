@@ -14,9 +14,10 @@ import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
+import server.chunk_jobs.{has_pieces, starts_of, take_starts}
 import server.log.{Entry}
 import server.play.{block_states}
-import storage.chunk.{ChunkFormat}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest, StructureIndex}
 import world.pos.{ChunkPos}
 import worldgen.facts.{NORTH}
 import worldgen.generator.{GenSetup, Worker}
@@ -194,7 +195,40 @@ fn with_templates(format: ChunkFormat, worker: mut Worker) {
     println("with templates: boxes from the elements and templates, a monument made again")
 }
 
+fn any_piece() {
+    for saved in [
+        Tag.End,
+        tag(#"{}"#),
+        tag(#"{starts:42}"#),
+        tag(#"{References:{a:[L;0L]},starts:{a:1,b:{Children:2},c:{Children:[1,2]}}}"#),
+        tag(#"{starts:{a:{Children:[{BB:[I;0,1,2,3,4]}]}}}"#),
+        tag(#"{starts:{a:{id:INVALID,Children:[{BB:[I;9,8,7,6,5,4,3]}]}}}"#),
+        tag(#"{starts:{a:{Children:[{},{BB:[B;1b,2b,3b,4b,5b,6b]}]}}}"#),
+        tag(#"{starts:{a:{Children:[]},b:{Children:[{BB:[L;1L,2L,3L,4L,5L,6L]}]}}}"#),
+        tag(#"{starts:{a:{Children:[{BB:[1.0d,2.0d,3.0d,4.0d,5.0d,6.0d]}]}}}"#),
+    ] {
+        var found = false
+        for start in StructureIndex.of(saved).starts {
+            if not start.pieces.is_empty() { found = true }
+        }
+        check(has_pieces(saved) == found, "piece detection differs for {saved.to_snbt()}")
+        let taken = take_starts(saved.copy())
+        check(taken == starts_of(saved), "taking starts differs for {saved.to_snbt()}")
+        check(StructureIndex.of_starts(taken).starts == StructureIndex.of(saved).starts, "start order changed")
+        if let Tag.Compound(_) = saved {
+            var rest = ChunkRest.empty(24)
+            rest.structures = saved.copy()
+            rest.block_entities.push(tag(#"{id:chest,x:1,y:20,z:3}"#))
+            let packed = PackedRest.of(rest)
+            let expected = if found { some(saved.copy()) } else { none }
+            check(packed.structures_with_pieces() == expected, "packed index")
+            check(packed.with_entities([]).structures_with_pieces() == expected, "packed without an index")
+        }
+    }
+}
+
 pub fn main() {
+    any_piece()
     piece_types()
     jigsaw_elements()
     boxes()

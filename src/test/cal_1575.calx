@@ -39,7 +39,7 @@ import std.path
 import storage.chunk.{ChunkFormat, SavedTick}
 import storage.region.{Compression}
 import world.blocks.{default_offsets, first_states}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, hash_u16_section}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, WORLD_SURFACE, hash_u16_section}
 import world.distance.{DistanceManager}
 import world.entities.{Entities}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
@@ -545,6 +545,10 @@ fn test_rtick_cache_refresh_and_level_promotions() {
     assert(level.set_block(2, -60, 3, stone, 0), "set stone")
     assert(level.state_here(2, -60, 3) == some(stone), "state_here must see stone immediately")
     level.cache_chunk_for_reads(k0)
+    assert(level.height_at(WORLD_SURFACE, 2, 3) == some(-59), "raised surface in the cached chunk")
+    assert(level.height_at(WORLD_SURFACE, -14, 3) == some(-60), "same column in the next chunk")
+    assert(level.set_block(2, -60, 3, AIR_STATE, 0), "clear the top block")
+    assert(level.height_at(WORLD_SURFACE, 2, 3) == some(-60), "surface after removing the top block")
     assert(level.set_block(2, -60, 3, grass, 0), "set grass on cached live chunk")
     assert(level.state_here(2, -60, 3) == some(grass), "state_here must see grass through refreshed RTICK_LIVE cache")
     // Verify `packet_deferred` on a live mutated chunk returns `Pending` matching `packet` bytes.

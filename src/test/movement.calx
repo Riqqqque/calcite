@@ -9,12 +9,15 @@ module test.movement
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import world.body.{Body, BodyFacts}
+import world.block_flags.{BLOCK_ENTITY, LARGE_COLLISION}
+import world.body.{Body, BodyFacts, support_of}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks, EntityCollision, entity_can_stand_on}
 import world.movement.{Colliders, Mover, MovementStates, collide_shape, collide_with, swept}
 import world.movement_shapes.{collide_cases}
-import worldgen.facts.{Facts}
+import world.state_shapes.{StateRow}
+import world.states.{ExtraBlock}
+import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts}
 
 fn check(got: bool, what: str) {
     if not got {
@@ -62,6 +65,12 @@ struct World {
     ground: u32
     placed: Map<i64, u32>
     border: (f64, f64, f64, f64)? = none
+    read_floor: bool = false
+    opened: f32 = 0.0f32
+    air_rows: (i32, i32)? = none
+    interior: bool = false
+    one_column: bool = false
+    moving: bool = false
 }
 
 fn key(x: i32, y: i32, z: i32) -> i64 {
@@ -81,6 +90,40 @@ impl CollisionBlocks for World {
             return some(self.ground)
         }
         return some(0)
+    }
+
+    fn has_moving(self) -> bool {
+        return self.moving
+    }
+
+    fn swept_interior(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if self.one_column {
+            check((x0, y0, z0, x1, y1, z1) == (7, -1, 7, 9, 2, 9), "the proof must include the outer layer")
+        }
+        return self.interior
+    }
+
+    fn swept_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if self.one_column {
+            check(x == 8 and z == 8 and (y == 0 or y == 1), "read outside the proven column")
+        }
+        return self.collision_state(x, y, z)
+    }
+
+    fn swept_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        _ = (x0, z0, x1, z1)
+        let (lo, hi) = self.air_rows else return false
+        return y0 >= lo and y1 <= hi
+    }
+
+    fn swept_floor(self, x: i32, y: i32, z: i32) -> u32? {
+        if not self.read_floor or self.collision_state(x, y, z) != some(0u32) { return none }
+        return self.collision_state(x, y - 1, z)
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = (x, y, z)
+        return self.opened
     }
 
     fn collision_border(self) -> (f64, f64, f64, f64)? {
@@ -346,11 +389,169 @@ fn standing_on_scaffolding(f: Facts) {
     println("standing on scaffolding: stable only from above, unstable bottom also at its base")
 }
 
+// Compare with the independent supporting-block scan, including tied
+// supports, a chunk edge, and a move which can land on a higher block.
+fn walking_support(m: MovementStates, f: Facts) {
+    let t = BodyFacts.new(f)
+    var w = World { ground: state(f, "minecraft:stone"), placed: Map<i64, u32>() }
+    w.placed.insert(key(10, 1, 8), state(f, "minecraft:stone"))
+    for step in [0.0f32, 0.6f32, 1.25f32] {
+        for x in [-8.5, 7.5, 8.0, 9.5, 15.5] {
+            for dx in [-0.25, 0.0, 0.5, 1.0] {
+                var b = Body.made(1, 0, x, 1.0, 8.5, 1.0f32, 1.0f32, 0.5f32, 0.08)
+                b.step = step
+                b.on_ground = true
+                _ = b.collide_move(f, m, t, w, dx, -0.08, 0.0)
+                let wanted = support_of(f, m, w, b.bounding_box(), b.x, b.y, b.z, b.mover(), b.vertical_below, b.x - x, b.z - 8.5, false)
+                check(b.support == wanted, "walking support differs from a fresh scan")
+                check(b.no_blocks == (b.vertical_below and wanted == none), "support flag after walking")
+                if step == 1.25f32 and x == 9.5 and dx == 1.0 {
+                    check(same(b.y, 2.0) and b.support == some((10, 1, 8)), "step up kept the old floor")
+                }
+            }
+        }
+    }
+
+    var walker = Body.made(1, 0, 8.5, 1.0, 8.5, 0.6f32, 1.0f32, 0.5f32, 0.08)
+    walker.step = 0.6f32
+    walker.on_ground = true
+    var tied = walker.copy()
+    _ = tied.collide_move(f, m, t, w, 0.5, -0.08, 0.5)
+    check(tied.support == some((9, 0, 9)), "four equally near supports must break ties by z then x")
+
+    // Y collides before the diagonal move takes both feet past the edge.
+    var ledge = World { ground: 0, placed: Map<i64, u32>() }
+    ledge.placed.insert(key(8, 0, 8), w.ground)
+    for was_empty in [false, true] {
+        var b = walker.copy()
+        b.no_blocks = was_empty
+        _ = b.collide_move(f, m, t, ledge, 1.0, -0.08, 1.0)
+        check(b.vertical_below and same(b.x, 9.5) and same(b.z, 9.5), "expected a landing followed by a clear diagonal move")
+        let wanted: (i32, i32, i32)? = if was_empty { none } else { some((8, 0, 8)) }
+        check(b.support == wanted and b.no_blocks == was_empty, "walking off a ledge lost the previous support rule")
+    }
+}
+
+fn standing_support(m: MovementStates, f: Facts) {
+    let t = BodyFacts.new(f)
+    let stone = state(f, "minecraft:stone")
+    let lid = f.with_name(state(f, "minecraft:shulker_box"), String("facing"), String("down"))!
+    for neighbor in [0u32, stone, lid, state(f, "minecraft:oak_fence"), state(f, "minecraft:stone_slab")] {
+        var w = World { ground: stone, placed: Map<i64, u32>(), opened: 1.0f32 }
+        w.placed.insert(key(7, 1, 8), neighbor)
+        var fast = w.copy()
+        fast.read_floor = true
+        for x in [-8.25, 7.9, 8.0, 8.00000001, 8.1, 8.5, 15.99] {
+            for y in [0.0, 1.0, 1.0000002, 1.5] {
+                for width in [0.0f32, 0.6f32, 1.4f32] {
+                    for dy in [-1.0, -0.08, -1.0e-6, -1.0e-8, 0.0, 0.04] {
+                        var a = Body.made(1, 0, x, y, 8.5, width, 1.0f32, 0.5f32, 0.08)
+                        a.step = 0.6f32
+                        a.on_ground = true
+                        var b = a.copy()
+                        let want = a.collide_move(f, m, t, w, -0.0, dy, 0.0)
+                        let got = b.collide_move(f, m, t, fast, -0.0, dy, 0.0)
+                        check(got == want and same(a.x, b.x) and same(a.y, b.y) and same(a.z, b.z), "standing move")
+                        if let actual = got {
+                            let prior = want!
+                            check(same(actual.mx, prior.mx) and same(actual.my, prior.my) and same(actual.mz, prior.mz) and same(actual.pos_dy, prior.pos_dy), "standing deltas")
+                        }
+                        check(a.vertical_below == b.vertical_below and a.no_blocks == b.no_blocks and a.support == b.support, "standing support")
+                        if x == 8.0 and y == 1.0 and width == 0.6f32 and dy == -0.08 and neighbor == lid {
+                            check(b.support == some((7, 1, 8)), "equally close shulker lid above the floor")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collision_layer(m: MovementStates, f: Facts) {
+    // Lids are the only SWEEP_FACE exception to the LARGE_COLLISION test.
+    for s in 0u32..f.table.len() {
+        if m.is_lid(s) {
+            check(f.flags(s) & (LARGE_COLLISION | BLOCK_ENTITY) != 0u32, "a lid would be skipped")
+        }
+    }
+    let stone = state(f, "minecraft:stone")
+    var w = World { ground: stone, placed: Map<i64, u32>(), interior: true, one_column: true }
+    let b = item(8.5, 1.0, 8.5)
+    let mover = Mover { y: 1.0, fall: 0.0 }
+    let got = m.collide_move_direct(f, w, b, swept(b, 0.1, -0.08, 0.0), 0.1, -0.08, 0.0, mover)
+    check(got == (0.1, 0.0, 0.0), "a trimmed sweep missed the ground")
+    check(support_of(f, m, w, b, 8.5, 1.0, 8.5, mover, true, 0.0, 0.0, false) == some((8, 0, 8)), "a trimmed sweep lost its support")
+
+    w.one_column = false
+    w.placed.insert(key(16, 1, 16), stone)
+    let t = BodyFacts.new(f)
+    var slow = w.copy()
+    slow.interior = false
+    for x in [15.5, 16.0, 16.5] {
+        for dx in [-0.3, 0.0, 0.7] {
+            var a = Body.made(1, 0, x, 1.0, 15.5, 0.6f32, 1.8f32, 1.5f32, 0.08)
+            a.on_ground = true
+            a.step = 0.6f32
+            var fast = a.copy()
+            let want = a.collide_move(f, m, t, slow, dx, -0.08, 0.6)
+            let actual = fast.collide_move(f, m, t, w, dx, -0.08, 0.6)
+            check(actual == want and a.support == fast.support and a.vertical_below == fast.vertical_below, "corner collision or support changed")
+        }
+    }
+    // A moving piston prevents the shortcut, even with a positive hint.
+    w.moving = true
+    w.placed.insert(key(4, 1, 4), state(f, "minecraft:oak_fence"))
+    let above = item(4.5, 2.6, 4.5)
+    let (_, dy, _) = m.collide_move_direct(f, w, above, swept(above, 0.0, -0.2, 0.0), 0.0, -0.2, 0.0, Mover { y: 2.6, fall: 0.0 })
+    check(same(dy, 2.5 - 2.6), "a moving sweep missed the fence below")
+}
+
+// Air can have a custom collision box. A separate supporting-block scan can
+// skip its rows even when the larger movement sweep sees a shape there.
+fn custom_floor(f: Facts) {
+    let air = f.ids.air_state
+    let extra = f.table.len()
+    let cube: List<List<f64>> = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
+    let row = StateRow { template: air, collision: some(cube.copy()), outline: none }
+    let table = f.table.with_states([extra], [f.table.flags(air)], [true], [row])
+    let codec = f.codec.with_blocks([ExtraBlock { name: String("test:air_floor"), properties: [], default_offset: 0 }])
+    let custom = f.with_blocks(codec, table, [ExtraBlockFacts { template: f.block(air), states: [ExtraStateFacts { template: air, collision: some(cube) }] }])
+    let m = MovementStates.new(custom)
+    let t = BodyFacts.new(custom)
+    let stone = state(f, "minecraft:stone")
+    var w = World { ground: 0, placed: Map<i64, u32>(), read_floor: true, air_rows: some((4, 7)) }
+    w.placed.insert(key(8, 3, 8), stone)
+    w.placed.insert(key(8, 5, 8), extra)
+    w.placed.insert(key(8, 8, 8), stone)
+    var b = Body.made(1, 0, 8.5, 6.0, 8.5, 0.6f32, 1.0f32, 0.5f32, 0.08)
+    b.step = 0.6f32
+    _ = b.collide_move(custom, m, t, w, 0.0, -2.0, 0.0)
+    check(b.vertical_below and b.y == 6.0 and b.support == none, "custom floor must keep the separate support read")
+
+    w.placed.insert(key(8, 4, 8), stone)
+    _ = w.placed.remove(key(8, 8, 8))
+    w.air_rows = some((5, 8))
+    var falling = Body.made(1, 0, 8.5, 6.0, 8.5, 0.6f32, 1.0f32, 0.5f32, 0.08)
+    falling.step = 0.0f32
+    _ = falling.collide_move(custom, m, t, w, 0.0, -1.0, 0.0)
+    check(falling.y == 5.0 and not falling.vertical_below, "the skipped custom air row must not stop the fall")
+
+    w.interior = true
+    w.placed.insert(key(4, 1, 4), state(f, "minecraft:oak_fence"))
+    let above = item(4.5, 2.6, 4.5)
+    let (_, dy, _) = m.collide_move_direct(custom, w, above, swept(above, 0.0, -0.2, 0.0), 0.0, -0.2, 0.0, Mover { y: 2.6, fall: 0.0 })
+    check(same(dy, 2.5 - 2.6), "a custom registry must keep the outer layer")
+}
+
 pub fn main() {
     let f = facts()
     let m = MovementStates.new(f)
     vanilla(m)
     by_hand(m, f)
+    walking_support(m, f)
+    standing_support(m, f)
+    collision_layer(m, f)
+    custom_floor(f)
     empty_context(m, f)
     border(m, f)
     factors(m, f)

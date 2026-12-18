@@ -174,6 +174,11 @@ fn test_level_fetched_starts_record_and_replay() {
     let rep_found = rep_level.structure_starts_at(4, 64, 4)
     check(rep_found.len() == 1 and rep_found[0].structure == "minecraft:fortress" and rep_found[0].piece, "replay should recover fortress start from log")
     check(rep_level.take_lines().is_empty(), "replay load_starts_now must not invoke generator when answer is in log")
+    rep_level.give_fetched_starts_answers([(start_chunk, none)])
+    let boundary = rep_level.structure_starts_at(4, 128, 4)
+    check(boundary.len() == 1 and boundary[0].piece, "lookup at the edge should use the cached box")
+    _ = rep_level.forget_proto(start_key)
+    check(rep_level.structure_starts_at(4, 64, 4).is_empty(), "a new empty answer must replace the cached box")
     // Absent entry in replay returns none cleanly without falling back to `Generator.starts_at`.
     let miss_chunk = ChunkPos { x: 10, z: -13 }
     let miss_key = miss_chunk.pack()

@@ -465,11 +465,11 @@ fn climbed(lf: LivingFacts) {
     var told = String()
     for (climbed_at, ward) in [(some((0, 64, 1)), Ward { climbed: some(LADDER_FALL) }), (some((0, 64, 1)), Ward()), (none, Ward { climbed: some(LADDER_FALL) })] {
         var cat = Living.made(lf, kind_of("cat"), 22, 186i64, 0.5, 64.0, 0.5, 0.6f32, 0.7f32, 0.35f32, armor_stand_data())
-        cat.combat = some(CombatTracker())
+        cat.put_combat(CombatTracker())
         cat.last_climbable = climbed_at
         var drawn9 = Drawless()
         _ = cat.hurt_server(lf, lf.damage, Damage.of(lf.damage, "fall"), 3.0f32, 0i64, false, false, ward, Bare {}, mut drawn9, mut sounds, mut missing)
-        let c = cat.combat ?? CombatTracker()
+        let c = cat.copy_combat() ?? CombatTracker()
         told = "{told}{c.entries[0].fall_location ?? 0u8} "
     }
     check(told, "{LADDER_FALL} {OTHER_CLIMBABLE_FALL} 0 ", "where its falls began")

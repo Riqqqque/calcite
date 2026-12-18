@@ -866,6 +866,19 @@ impl PackedRest {
         return structure_index_at(self.bytes, 0)
     }
 
+    /// The structures for a start reload. Most saved chunks have no pieces, which the
+    /// index can tell us without unpacking their block entities or scheduled ticks.
+    pub fn structures_with_pieces(self) -> Tag? {
+        if self.meta_ready {
+            let index = self.cached_index else return none
+            if not index.has_pieces() { return none }
+            return some(structures_at(self.bytes, 0))
+        }
+        let structures = structures_at(self.bytes, 0)
+        if not StructureIndex.of(structures).has_pieces() { return none }
+        return some(structures)
+    }
+
     /// The rest it was packed from.
     pub fn unpack(self) -> ChunkRest {
         return unpacked(self.bytes)
@@ -1702,19 +1715,37 @@ impl StructureIndex {
                 }
             }
         }
-        if m.contains("starts") {
-            if let Tag.Compound(starts) = m["starts"] {
-                for (id, start) in starts {
-                    out.starts.push(held_start(id, start))
-                }
-            }
+        if let starts = m.find("starts") {
+            out.add_starts(starts)
         }
         return out
+    }
+
+    /// A partial chunk only carries the starts, without a structures wrapper.
+    pub fn of_starts(starts: Tag?) -> StructureIndex {
+        var out = StructureIndex {}
+        if let t = starts { out.add_starts(t) }
+        return out
+    }
+
+    fn add_starts(mut self, tag: Tag) {
+        if let Tag.Compound(starts) = tag {
+            for (id, start) in starts {
+                self.starts.push(held_start(id, start))
+            }
+        }
     }
 
     /// Whether it has nothing in it, as most chunks' don't.
     pub fn is_empty(self) -> bool {
         return self.references.is_empty() and self.starts.is_empty()
+    }
+
+    fn has_pieces(self) -> bool {
+        for held in self.starts {
+            if not held.pieces.is_empty() { return true }
+        }
+        return false
     }
 
     /// The start of the structure `id` it holds, if it holds one.

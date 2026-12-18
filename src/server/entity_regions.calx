@@ -80,21 +80,29 @@ impl EntityRegions {
     // Keep player order, but refresh only the players this owner can observe
     // directly. A remote player killed during this phase is still in the cut.
     pub fn followers(self, k: usize, now: List<Follower>) -> List<Follower> {
+        // Each entry points to the first live row and records whether it was in
+        // the cut. Walk the lists themselves for both passes to preserve their order.
+        var positions = Map<i32, (usize, bool)>()
+        for i in 0..now.len() {
+            let j = now.len() - 1 - i
+            positions.insert(now[j].id, (j, false))
+        }
         var out = List<Follower>()
+        out.reserve(self.players.len().max(now.len()))
         for p in self.players {
-            if self.homes.get(p.id) == some(k) {
-                for live in now {
-                    if live.id == p.id {
-                        out.push(live.copy())
-                        break
-                    }
+            let local = self.homes.get(p.id) == some(k)
+            if let (i, _) = positions.get(p.id) {
+                positions.insert(p.id, (i, true))
+                if local {
+                    out.push(now[i].copy())
                 }
-            } else {
+            }
+            if not local {
                 out.push(p.copy())
             }
         }
         for live in now {
-            if (self.homes.get(live.id) ?? 0) == k and not self.players.any(|p| p.id == live.id) {
+            if (self.homes.get(live.id) ?? 0) == k and not positions[live.id].1 {
                 out.push(live.copy())
             }
         }

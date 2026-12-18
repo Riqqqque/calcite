@@ -524,6 +524,20 @@ fn run_offset_promotion_same_chunk(v: Vanilla, rsa: RsaKey, folder: String, enab
     send_move(mut rig, alpha, 0.5, -60.0, 8.0)
     rig.tick()
 
+    // Keep the item visible but move it across the viewer. Crossing chunk zero
+    // twice in one tick now takes it out of range and back in. The first scan
+    // needs the new position and the second must also work without a refresh.
+    assert(not rig.clients[alpha].seen.is_empty(), "expected the item before crossing chunk zero")
+    let item = rig.clients[alpha].seen[0]
+    let adds = count_id(rig.clients[alpha].seen, item)
+    let fulls = rig.server.items_see_full_scans
+    rig.console(String("tp @e[type=minecraft:item,limit=1] 31.75 -60 8.0"))
+    send_move(mut rig, alpha, -0.5, -60.0, 8.0)
+    send_move(mut rig, alpha, 0.5, -60.0, 8.0)
+    rig.tick()
+    assert(rig.server.items_see_full_scans >= fulls + 2, "expected both chunk crossings to scan trackers")
+    assert(count_id(rig.clients[alpha].seen, item) == adds + 1, "the viewer must see the item again after returning")
+
     let traces = finish_capture(mut rig, [alpha])
     let hits = rig.server.items_see_cache_hits
     stopped(mut rig)

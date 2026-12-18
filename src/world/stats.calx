@@ -176,9 +176,9 @@ impl PlayerStats {
         if self.scoring {
             self.scored.push((String(stat_key), some(by)))
         }
-        if self.stats.contains(stat_key) {
-            let sum = i64(self.stats[stat_key].count) + i64(by)
-            self.stats[stat_key].count = i32.wrap(if sum > MOST { MOST } else { sum })
+        if let current = mut self.stats.find(stat_key) {
+            let sum = i64(current.count) + i64(by)
+            current.count = i32.wrap(if sum > MOST { MOST } else { sum })
         } else {
             let sum = i64(by)
             self.stats.insert(String(stat_key), Counted { kind: String("minecraft:custom"), value: "minecraft:{name}", count: i32.wrap(if sum > MOST { MOST } else { sum }) })

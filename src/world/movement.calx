@@ -1048,6 +1048,22 @@ impl MovementStates {
         return (r.mx, r.my, r.mz)
     }
 
+    // With no horizontal move, a unit cube touching the feet stops the fall.
+    // Away from grid lines its center is the closest possible support, tied
+    // only with the cell at the feet, which swept_floor checks is air.
+    fn standing_unit<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, y_hi: i32, x: f64, y: f64, z: f64, half_w: f64) -> (i32, i32, i32)? {
+        if half_w < 1.0e-5 or y != b.min_y or y == 0.0 or y != y.floor() or f.table.has_custom() { return none }
+        if x.abs() >= 30000000.0 or z.abs() >= 30000000.0 or y.abs() >= 30000000.0 { return none }
+        let bx = i32.saturate(x.floor())
+        let by = i32.saturate(y) - 1
+        let bz = i32.saturate(z.floor())
+        if by > y_hi or (x - f64(bx) - 0.5).abs() >= 0.49999 or (z - f64(bz) - 0.5).abs() >= 0.49999 { return none }
+        if not b.intersects(f64(bx), y, f64(bz), f64(bx + 1), y + 1.0, f64(bz + 1)) { return none }
+        let floor = blocks.swept_floor(bx, by + 1, bz) else return none
+        if floor == 0u32 or self.sweep[usize(floor)] & SWEEP_UNIT == 0u8 { return none }
+        return some((bx, by, bz))
+    }
+
     pub fn collide_move_direct_support<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, area: Aabb, dx: f64, dy: f64, dz: f64, mover: Mover, cur_x: f64, cur_y: f64, cur_z: f64, half_w: f64, no_blocks: bool, try_support: bool) -> DirectMove {
         if dx.to_bits() == 0u64 and dy.to_bits() == 0u64 and dz.to_bits() == 0u64 {
             return DirectMove { mx: 0.0, my: 0.0, mz: 0.0 }
@@ -1070,6 +1086,11 @@ impl MovementStates {
         let sized = area.max_x - area.min_x > 1.0e-7 and area.max_y - area.min_y > 1.0e-7 and area.max_z - area.min_z > 1.0e-7
         let has_skip = mover.skip_a != none or mover.skip_b != none
         let lava_ok = mover.stands_on_lava
+        if try_support and same_chunk and not moving and not has_skip and not lava_ok and dx == 0.0 and dz == 0.0 and dy <= -1.0e-6 and dy >= -1.0 {
+            if let pos = self.standing_unit(f, blocks, b, y_hi, cur_x, cur_y, cur_z, half_w) {
+                return DirectMove { mx: 0.0, my: 0.0, mz: 0.0, support_known: true, support: some(pos) }
+            }
+        }
         var units_x: [i32; 32] = [0; 32]
         var units_y: [i32; 32] = [0; 32]
         var units_z: [i32; 32] = [0; 32]
@@ -1079,12 +1100,13 @@ impl MovementStates {
         var has_last = false
         var last_cx = 0
         var last_cz = 0
-        for z in z0..=z1 {
+        let inset = sweep_inset(f, blocks, moving, x0, y0, z0, x1, y1, z1)
+        for z in z0 + inset..=z1 - inset {
             let z_edge = if z == z0 or z == z1 { 1 } else { 0 }
             let cz = z >> 4
-            for y in y0..=y_hi {
+            for y in y0 + inset..=y_hi.min(y1 - inset) {
                 let yz_edges = z_edge + (if y == y0 or y == y1 { 1 } else { 0 })
-                for x in x0..=x1 {
+                for x in x0 + inset..=x1 - inset {
                     let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                     if edges >= 3 {
                         continue
@@ -1298,12 +1320,13 @@ impl MovementStates {
         var has_last = false
         var last_cx = 0
         var last_cz = 0
-        for z in z0..=z1 {
+        let inset = sweep_inset(f, blocks, moving, x0, y0, z0, x1, y1, z1)
+        for z in z0 + inset..=z1 - inset {
             let z_edge = if z == z0 or z == z1 { 1 } else { 0 }
             let cz = z >> 4
-            for y in y0..=y_hi {
+            for y in y0 + inset..=y_hi.min(y1 - inset) {
                 let yz_edges = z_edge + (if y == y0 or y == y1 { 1 } else { 0 })
-                for x in x0..=x1 {
+                for x in x0 + inset..=x1 - inset {
                     let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                     if edges >= 3 {
                         continue
@@ -1742,6 +1765,13 @@ fn promote_units(out: mut Colliders, ux: [i32; 32], uy: [i32; 32], uz: [i32; 32]
         out.ends.push(out.boxes.len())
         out.at.push((ux[k], uy[k], uz[k]))
     }
+}
+
+// Only SWEEP_FACE shapes and moving pistons can matter in the extra layer.
+// Keep the original bounds for the edge tests even when that layer is skipped.
+fn sweep_inset<B: CollisionBlocks>(f: Facts, blocks: B, moving: bool, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> i32 {
+    if moving or f.table.has_custom() or x0 + 1 >= x1 or y0 + 1 >= y1 or z0 + 1 >= z1 { return 0 }
+    return if blocks.swept_interior(x0, y0, z0, x1, y1, z1) { 1 } else { 0 }
 }
 
 fn pos_before(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {

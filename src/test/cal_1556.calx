@@ -298,6 +298,17 @@ fn test_idle_players_get_waypoint_links(v: Vanilla, rsa: RsaKey) {
     rig.send(c1, packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
     rig.tick_n(3)
     assert(rig.clients[c1].heard.contains(String("waypoint")), "expected idle Alice to receive waypoint link for Bob on zero-delta position reminder, heard: {rig.clients[c1].heard}")
+
+    rig.console(String(#"summon minecraft:pig 5.5 -60 2.5 {NoAI:1b,Passengers:[{id:"minecraft:chicken",NoAI:1b}]}"#))
+    rig.tick_n(3)
+    let riding = answer(mut rig, String("execute as @e[type=minecraft:chicken,limit=1] on vehicle if entity @s[type=minecraft:pig]"))
+    assert(riding.contains("Test passed"), "the chicken should be riding the pig: {riding}")
+    rig.drain()
+    rig.clients[c2].heard.clear()
+    rig.clients[c2].listening = true
+    rig.send(c1, packet(ServerboundMovePlayerPos { x: 1.5, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.tick_n(3)
+    assert(rig.clients[c2].heard.contains(String("waypoint")), "an unrelated passenger hid Alice's move")
     stopped(mut rig)
 }
 

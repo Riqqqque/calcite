@@ -1450,6 +1450,31 @@ pub fn despawn_distance(category: i32) -> i32 {
 
 pub const NO_DESPAWN_DISTANCE: i32 = 32
 
+// Species groups for searches with a small, fixed set of possible prey.
+// Group only species these searches treat identically.
+const VILLAGER_PREY: i32 = 1
+const GOLEM_PREY: i32 = 2
+const TURTLE_PREY: i32 = 4
+const AXOLOTL_PREY: i32 = 8
+const WOLF_PREY: i32 = 16
+const PIGLIN_PREY: i32 = 32
+const CAT_PREY: i32 = 64
+const ARMADILLO_PREY: i32 = 128
+const ENDERMITE_PREY: i32 = 256
+
+pub fn prey_group(s: i32) -> i32 {
+    if s == VILLAGER or s == WANDERING_TRADER { return VILLAGER_PREY }
+    if s == IRON_GOLEM { return GOLEM_PREY }
+    if s == TURTLE { return TURTLE_PREY }
+    if s == AXOLOTL { return AXOLOTL_PREY }
+    if s == WOLF { return WOLF_PREY }
+    if s == PIGLIN or s == PIGLIN_BRUTE { return PIGLIN_PREY }
+    if s == CAT or s == OCELOT { return CAT_PREY }
+    if s == ARMADILLO { return ARMADILLO_PREY }
+    if s == ENDERMITE { return ENDERMITE_PREY }
+    return 0
+}
+
 /// A bee's flags, `Bee`'s `DATA_FLAGS_ID`, at `OWN`: rolling, stung and with nectar (CAL-177).
 pub const BEE_ROLLING: i32 = 2
 pub const BEE_STUNG: i32 = 4
@@ -2067,7 +2092,7 @@ pub struct Mob {
     held_range: bool = false
     held_spear: Kinetic? = none
     held_reach: Reach? = none
-    pub stab_due: StabDue? = none
+    pub stab_due: Box<StabDue>? = none
     /// Whether its level's game rule `mob_griefing` lets it break blocks, and whether
     /// `universal_anger` has it, where it's neutral and a player hurt it, angry at all players, as
     /// its level says before it ticks (CAL-159).
@@ -2140,7 +2165,7 @@ pub struct Mob {
     /// What it rides and steers, which its level lends it for its tick (D710): that one's
     /// navigation and move control, which its goals use, `getNavigation` and `getMoveControl`,
     /// and what those read of that one; and whether its goals have them now.
-    pub steering: Steering? = none
+    pub steering: Box<Steering>? = none
     steered: bool = false
     /// The mobs near it its goals look among for a parent or a partner, as its level found them
     /// for this tick where it may look, `wants_kin`, and whether its level's game rule `mob_drops`
@@ -2668,16 +2693,22 @@ impl Mob {
     /// Shares immutable/rarely-mutated living state and freezes the snapshot without
     /// copying the mob's AI subtrees (`navigation`, `goals`, `targets`, `sensing`, `brain`,
     /// `held_brain`).
+    pub fn frozen_copy(mut self) -> Mob {
+        self.require_live_ai("frozen_copy")
+        self.living.data.share()
+        self.living.attributes.share()
+        self.living.share_combat()
+        let frozen_ai = self.capture_frozen_ai()
+        let saved_ai = self.live_ai.pop()!
+        var snap = self.copy()
+        snap.frozen_ai = some(box_frozen_ai(frozen_ai))
+        self.live_ai.push(saved_ai)
+        return snap
+    }
+
     pub fn freeze_copy_own<S: FrozenMobSink>(own self, sink: mut S) {
         var live = self
-        live.require_live_ai("freeze_copy_own")
-        live.living.data.share()
-        live.living.attributes.share()
-        let frozen_ai = live.capture_frozen_ai()
-        let saved_ai = live.live_ai.pop()!
-        var snap = live.copy()
-        snap.frozen_ai = some(box_frozen_ai(frozen_ai))
-        live.live_ai.push(saved_ai)
+        let snap = live.frozen_copy()
         sink.put_live(live)
         sink.put_frozen(snap)
     }
@@ -2864,7 +2895,7 @@ impl Mob {
         // What hurts it kept, `LivingEntity.combatTracker`: its death told its owner where it's
         // tame, `TamableAnimal.die` (CAL-201), and logged where it's named, `LivingEntity.die`
         // (CAL-701).
-        mb.living.combat = some(CombatTracker())
+        mb.living.put_combat(CombatTracker())
         mb.living.data.shrink()
         mb.living.attributes.shrink()
         return mb
@@ -3021,7 +3052,7 @@ impl Mob {
                 mb.wither.bar = insecure_uuid(mut mb.living.body.random)
                 mb.living.body.bar = some(mb.wither.bar)
                 // Its bar named as it is as it's made, `getDisplayName` (CAL-694).
-                mb.living.body.bar_name = some(entity_display_name(String("minecraft:wither"), JavaUuid.new(mb.living.body.uuid.0, mb.living.body.uuid.1), none))
+                mb.living.body.bar_name = some(Box(entity_display_name(String("minecraft:wither"), JavaUuid.new(mb.living.body.uuid.0, mb.living.body.uuid.1), none)))
                 mb.living.takes_effects = false
             }
             if species == PIGLIN {
@@ -4906,27 +4937,35 @@ impl Mob {
         return self.target != none or self.living.hurt_by_mob != none or self.live_ai[0].goals.ranged_target() != none or not self.ordered_prey().is_empty()
     }
 
+    // Zero means the general selector below must decide.
+    pub fn prey_mask(self) -> i32 {
+        let me = self.species
+        if self.zombie_class() and me != ZOMBIFIED_PIGLIN {
+            let extra = if me == DROWNED { AXOLOTL_PREY } else { 0 }
+            return VILLAGER_PREY | GOLEM_PREY | TURTLE_PREY | extra
+        }
+        if self.skeletal() {
+            let extra = if me == WITHER_SKELETON { PIGLIN_PREY } else { 0 }
+            return WOLF_PREY | GOLEM_PREY | TURTLE_PREY | extra
+        }
+        if me == SPIDER or me == CAVE_SPIDER { return ARMADILLO_PREY | GOLEM_PREY }
+        let extra = if self.seeks_golems { GOLEM_PREY } else { 0 }
+        if me == CREEPER { return CAT_PREY | extra }
+        if me == ENDERMAN { return ENDERMITE_PREY | extra }
+        return 0
+    }
+
     /// Whether `Entities.prey_near` can skip building a `Follower` for a mob of `species` for
     /// this mob (CAL-589). Any in-range entity referenced by `target`, `hurt_by_mob`, or an
     /// active/pending goal (`pinned_prey`) is retained regardless of this filter; out-of-range
     /// lookups stay limited to `prey_near`'s explicit pinned fields.
     pub fn prey_wants_species(self, s: i32) -> bool {
+        let mask = self.prey_mask()
+        if mask != 0 { return mask & prey_group(s) != 0 }
         if self.seeks_golems and s == IRON_GOLEM {
             return true
         }
         let me = self.species
-        if self.zombie_class() and me != ZOMBIFIED_PIGLIN {
-            return s == VILLAGER or s == WANDERING_TRADER or s == IRON_GOLEM or s == TURTLE or (me == DROWNED and s == AXOLOTL)
-        }
-        if self.skeletal() {
-            return s == WOLF or s == IRON_GOLEM or s == TURTLE or (me == WITHER_SKELETON and (s == PIGLIN or s == PIGLIN_BRUTE))
-        }
-        if me == CREEPER {
-            return s == OCELOT or s == CAT
-        }
-        if me == SPIDER or me == CAVE_SPIDER {
-            return s == ARMADILLO or s == IRON_GOLEM
-        }
         if me == CAT {
             return s == RABBIT or s == TURTLE
         }
@@ -4938,9 +4977,6 @@ impl Mob {
                 return true
             }
             return s == LLAMA or s == TRADER_LLAMA or s == SHEEP or s == RABBIT or s == FOX or s == TURTLE or s == SKELETON or s == STRAY or s == BOGGED or s == PARCHED or s == WITHER_SKELETON
-        }
-        if me == ENDERMAN {
-            return s == ENDERMITE
         }
         if me == STRIDER {
             return s == STRIDER
@@ -4981,10 +5017,14 @@ impl Mob {
         if me == WITCH {
             return raider_kind(s)
         }
-        if me == ZOMBIFIED_PIGLIN or me == BLAZE or me == GHAST or me == ENDERMITE or me == SILVERFISH or me == COW or me == MOOSHROOM or me == PIG or me == SHEEP or me == CHICKEN or me == HORSE or me == DONKEY or me == MULE or me == SKELETON_HORSE or me == ZOMBIE_HORSE or me == TURTLE or me == BAT or me == COD or me == SALMON or me == TROPICAL_FISH or me == PARROT or me == BEE or me == HAPPY_GHAST {
-            return false
-        }
-        return true
+        return not self.filters_all_species()
+    }
+
+    // These species keep only attackers and explicitly pinned targets.
+    // The golem goal is a separate exception in prey_wants_species.
+    pub fn filters_all_species(self) -> bool {
+        let me = self.species
+        return me == ZOMBIFIED_PIGLIN or me == BLAZE or me == GHAST or me == ENDERMITE or me == SILVERFISH or me == COW or me == MOOSHROOM or me == PIG or me == SHEEP or me == CHICKEN or me == HORSE or me == DONKEY or me == MULE or me == SKELETON_HORSE or me == ZOMBIE_HORSE or me == TURTLE or me == BAT or me == COD or me == SALMON or me == TROPICAL_FISH or me == PARROT or me == BEE or me == HAPPY_GHAST
     }
 
     /// Entity IDs pinned by this mob's goals/targets that must always remain in `prey` (CAL-589).
@@ -9992,7 +10032,7 @@ impl Mob {
         let (sx, sy, sz) = (self.living.body.known_dx, self.living.body.known_dy, self.living.body.known_dz)
         let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
         let (x_rot, y_rot) = (self.living.body.x_rot, self.living.body.y_rot)
-        self.stab_due = some(StabDue {
+        self.stab_due = some(Box(StabDue {
             ticks: used - k.delay,
             eye: (x, y + f64(self.living.body.eyes), z),
             look: view_vector(x_rot, y_rot),
@@ -10002,7 +10042,7 @@ impl Mob {
             reach: self.held_reach ?? reach_of(none),
             kinetic: k,
             base_damage: self.living.attributes.base(attribute_id(String("attack_damage")) ?? 0),
-        })
+        }))
     }
 
     // How long its ambient sound's put off as it's played or it's hurt, `getAmbientSoundInterval`:
@@ -10153,11 +10193,7 @@ impl Mob {
         // `LivingEntity.tick`'s, every 20 ticks: what hurt it lately looked at again,
         // `recheckStatus` (CAL-201), every mob's, as each keeps them (CAL-701).
         if self.living.body.tick_count % 20 == 0 {
-            if let tracker = self.living.combat.take() {
-                var c = tracker
-                _ = c.recheck(self.living.body.tick_count, self.living.alive())
-                self.living.combat = some(c)
-            }
+            self.living.recheck_combat()
         }
         // `LivingEntity.tick`'s, before its `aiStep`: where it sleeps but can't act on its level
         // any more or its bed's gone, `checkBedExists`, it gets up (CAL-160).
@@ -24329,10 +24365,8 @@ impl Mob {
                 let (x, y, z, speed) = q
                 // Its own path, where a goal that keeps its own navigation gave it one as it steers
                 // what it rides, moves that one, `followThePath`'s `getMoveControl` (CAL-530).
-                if let held = self.steering.take() {
-                    var s = held
-                    s.moves.set_wanted(x, y, z, speed)
-                    self.steering = some(s)
+                if let s = mut self.steering {
+                    s.value.moves.set_wanted(x, y, z, speed)
                 } else {
                     self.moves.set_wanted(x, y, z, speed)
                 }
@@ -24671,7 +24705,7 @@ impl Mob {
         // Its look reads the navigation of what it steers, where it does, `getNavigation` (D710).
         var going = not self.live_ai[0].navigation.is_done()
         if let s = self.steering {
-            going = not s.navigation.is_done()
+            going = not s.value.navigation.is_done()
         }
         let reach = self.max_head_y_rot()
         if self.species == PHANTOM {
@@ -31768,6 +31802,12 @@ impl Mob {
         self.fox_ai_start_after_eat(players)
     }
 
+    fn fox_can_eat<W: Wearing>(self, items: W, players: List<Follower>) -> bool {
+        if not self.living.body.on_ground or self.fox_flag(FOX_SLEEPING) { return false }
+        let held = self.living.equipment[0] else return false
+        return items.worn_component(held, String("minecraft:food")) != none and items.worn_component(held, String("minecraft:consumable")) != none and self.without_target(players)
+    }
+
     // `Fox.aiStep`'s, before an animal's (CAL-201): alive and thinking, a tick more since it ate;
     // food in its mouth, `isConsumableFood`, without a target, on the ground and awake, past 600
     // ticks it's eaten, `fox_eats`, and its count 0, else past 560 one in 10, drawn, its eating heard and shown, entity event 45; without a target alive,
@@ -31776,19 +31816,16 @@ impl Mob {
     fn fox_ai_start<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         if self.living.alive() and not self.no_ai() {
             self.fox.since_eaten += 1
-            let held = self.living.equipment[0].copy()
-            if let h = held {
-                let food = items.worn_component(h.copy(), String("minecraft:food")) != none and items.worn_component(h.copy(), String("minecraft:consumable")) != none
-                if food and self.without_target(players) and self.living.body.on_ground and not self.fox_flag(FOX_SLEEPING) {
-                    if self.fox.since_eaten > 600 {
-                        if self.fox_eats(lf, f, m, mut blocks, items, min_y, h.copy(), mut sounds, mut rows, mut wake_ctx) {
-                            return true
-                        }
-                        self.fox.since_eaten = 0
-                    } else if self.fox.since_eaten > 560 and self.living.body.random.next_float() < 0.1f32 {
-                        self.living.play(mut sounds, String("entity.fox.eat"), 1.0f32, 1.0f32)
-                        self.living.show(Shown.Event(45i8), sounds.len())
+            if self.fox.since_eaten > 560 and self.fox_can_eat(items, players) {
+                if self.fox.since_eaten > 600 {
+                    let held = self.living.equipment[0].copy()!
+                    if self.fox_eats(lf, f, m, mut blocks, items, min_y, held, mut sounds, mut rows, mut wake_ctx) {
+                        return true
                     }
+                    self.fox.since_eaten = 0
+                } else if self.living.body.random.next_float() < 0.1f32 {
+                    self.living.play(mut sounds, String("entity.fox.eat"), 1.0f32, 1.0f32)
+                    self.living.show(Shown.Event(45i8), sounds.len())
                 }
             }
             self.fox_ai_start_after_eat(players)
@@ -35222,17 +35259,10 @@ impl Mob {
                 }
                 g.to_avoid = nearest_avoided(m, f, blocks, mut self.live_ai[0].sensing, me, kind, r, near, false)
             } else {
-                // A fox's of players not sneaking that it doesn't trust (CAL-201).
-                var fled = players.copy()
-                if self.species == FOX {
-                    fled = List<Follower>()
-                    for p in players {
-                        if not p.discrete and not self.fox_trusts(p.uuid) {
-                            fled.push(p.copy())
-                        }
-                    }
-                }
-                g.to_avoid = nearest_avoided(m, f, blocks, mut self.live_ai[0].sensing, me, fled, r, near, self.difficulty == 0)
+                // Test the fox's two trusted players during the search instead of
+                // copying every player into a separate list for each mob.
+                let trusted = if self.species == FOX { some((self.living.data.uuid(OWN + 2), self.living.data.uuid(OWN + 3))) } else { none }
+                g.to_avoid = nearest_avoided(m, f, blocks, mut self.live_ai[0].sensing, me, players, r, near, self.difficulty == 0, trusted)
             }
             let id = g.to_avoid else return false
             let p = self.followed(players, id) else return false
@@ -37172,11 +37202,11 @@ impl Mob {
         }
         let name = entity_display_name(String("minecraft:wither"), JavaUuid.new(self.living.body.uuid.0, self.living.body.uuid.1), custom)
         if let held = self.living.body.bar_name {
-            if held == name {
+            if held.value == name {
                 return false
             }
         }
-        self.living.body.bar_name = some(name)
+        self.living.body.bar_name = some(Box(name))
         return true
     }
 
@@ -39080,7 +39110,7 @@ impl Mob {
         self.require_live_ai("block_near_path")
         if self.steered {
             if let s = self.steering {
-                return self.live_ai[0].navigation.should_recompute_at(s.walker.x, s.walker.y, s.walker.z, x, y, z)
+                return self.live_ai[0].navigation.should_recompute_at(s.value.walker.x, s.value.walker.y, s.value.walker.z, x, y, z)
             }
         }
         return self.live_ai[0].navigation.should_recompute_at(self.living.body.x, self.living.body.y, self.living.body.z, x, y, z)
@@ -39094,7 +39124,7 @@ impl Mob {
         }
         if self.steered {
             if let s = self.steering {
-                return self.live_ai[0].navigation.recompute_sphere(s.walker.x, s.walker.y, s.walker.z)
+                return self.live_ai[0].navigation.recompute_sphere(s.value.walker.x, s.value.walker.y, s.value.walker.z)
             }
         }
         return self.live_ai[0].navigation.recompute_sphere(self.living.body.x, self.living.body.y, self.living.body.z)
@@ -39127,7 +39157,7 @@ impl Mob {
         // What it steers', where its goals have that one's navigation (D710).
         if self.steered {
             if let s = self.steering {
-                return s.walker
+                return s.value.walker
             }
         }
         return Walker {
@@ -39162,10 +39192,10 @@ impl Mob {
     fn own_maluses(self) -> List<f32> {
         if self.steered {
             if let s = self.steering {
-                if s.inherit {
+                if s.value.inherit {
                     return self.live_ai[0].navigation.costs()
                 }
-                return s.navigation.costs()
+                return s.value.navigation.costs()
             }
         }
         return self.live_ai[0].navigation.costs()
@@ -39179,7 +39209,7 @@ impl Mob {
         }
         if self.steered {
             if let s = mut self.steering {
-                s.navigation.pins = pins
+                s.value.navigation.pins = pins
                 return
             }
         }
@@ -39202,7 +39232,7 @@ impl Mob {
 
     /// What it steered this tick, given back, its own navigation and move control its own again
     /// (D710); none where it steers nothing.
-    pub fn take_steering(mut self) -> Steering? {
+    pub fn take_steering(mut self) -> Box<Steering>? {
         self.steer(false)
         return self.steering.take()
     }
@@ -39217,10 +39247,10 @@ impl Mob {
         var s = held
         let navigation = self.live_ai[0].navigation.copy()
         let moves = self.moves
-        self.live_ai[0].navigation = s.navigation.copy()
-        self.moves = s.moves
-        s.navigation = navigation
-        s.moves = moves
+        self.live_ai[0].navigation = s.value.navigation.copy()
+        self.moves = s.value.moves
+        s.value.navigation = navigation
+        s.value.moves = moves
         self.steering = some(s)
         self.steered = on
     }
@@ -40405,7 +40435,7 @@ impl Mob {
             death.owner = self.living.data.uuid(OWN + 1)
         }
         if self.is_tame() or named {
-            death.combat = self.living.combat.copy()
+            death.combat = self.living.copy_combat()
             death.hurt_by_player = self.living.hurt_by_player != none
             death.hurt_by = if death.hurt_by_player { self.living.hurt_by_player } else { self.living.hurt_by_mob }
         }
@@ -41151,7 +41181,7 @@ impl Mob {
     // are, `attackTarget`, the player object they are, wherever they go (CAL-490).
     fn strafe_set_target<B: NavLevel>(mut self, dr: mut Dragon, blocks: B, min_y: i32, p: own Follower) {
         let (px, py, pz) = (p.x, p.y, p.z)
-        dr.strafe_target = some(p)
+        dr.strafe_target = some(box_follower(p))
         let current = self.dragon_closest_node(mut dr, blocks, min_y)
         let target = dr.closest_node(px, py, pz, dr.first_node())
         let (bx, bz) = (i32.saturate(px.floor()), i32.saturate(pz.floor()))
@@ -41186,15 +41216,16 @@ impl Mob {
             self.dragon_phase_to(mut dr, HOLDING_PATTERN)
             return
         }
-        var p = kept
+        var target = kept
         var here = false
         for each in players {
-            if each.id == p.id and each.object == p.object {
-                p = each.copy()
+            if each.id == target.value.id and each.object == target.value.object {
+                target.value = each.copy()
                 here = true
             }
         }
-        dr.strafe_target = some(p.copy())
+        let p = target.value.copy()
+        dr.strafe_target = some(target)
         let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
         if dr.path != none and dr.path_done() {
             let (dx, dz) = (p.x - x, p.z - z)

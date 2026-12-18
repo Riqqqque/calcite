@@ -14,6 +14,7 @@
 ///      advances inhabited time, executes thunder draws, and preserves final random state.
 ///    - Split-region pass (`masks` path with two far-apart players) reads `mk_idx` from lent
 ///      `maker.entities.regions` across thunder strikes and spawns with exact parity.
+/// 3. Random ticks notify a navigating mob on farmland changes and return the borrowed state.
 module test.cal_1773
 
 import pack.data.{Data}
@@ -346,6 +347,79 @@ fn summon_many(rig: mut Rig, entity: str, count: i32) {
     rig.settle()
 }
 
+fn test_random_tick_navigation(v: Vanilla, rsa: RsaKey) {
+    var rig = prepare_rig(v, rsa, String("cal_1773_random_navigation"), false, true)
+    check_random_tick_navigation(mut rig)
+    stopped(mut rig)
+
+    var split = prepare_split_region_rig(v, rsa, String("cal_1773_navigation_split"), false)
+    split.server.enable_live_actors()
+    split.server.set_game_time_for_test(0, 100)
+    check_random_tick_navigation(mut split)
+    assert(split.server.weather_worker_for_test(0, 20, 0) == some(true))
+    stopped(mut split)
+
+    var taped = prepare_split_region_rig(v, rsa, String("cal_1773_navigation_taped"), false)
+    taped.server.enable_live_actors()
+    taped.server.set_game_time_for_test(0, 100)
+    taped.server.tape_levels()
+    check_random_tick_navigation(mut taped)
+    assert(taped.server.weather_worker_for_test(0, 20, 0) == none)
+    let lines = taped.server.take_tape(false)
+    assert(lines.contains("tickChunk:0,0") and lines.contains("tickChunk:20,0"))
+    stopped(mut taped)
+    println("ok 6 random tick navigation")
+}
+
+fn check_random_tick_navigation(rig: mut Rig) {
+    // Run just the chunk pass. The scheduled ticks for covered farmland must not run first.
+    rig.console("tick freeze")
+    rig.console("gamerule random_tick_speed 32")
+    rig.console("fill 7 -42 0 9 -42 15 stone")
+    rig.console("setblock 8 -42 8 dirt")
+    let dirt = rig.server.block_state_for_test(0, 8, -42, 8)
+    // Every second BlockRandom step advances x by 9*x + an odd constant modulo 16.
+    // In 32 rolls each x is drawn twice, regardless of earlier chunks or precipitation.
+    rig.console("fill 4 -48 0 5 -33 15 farmland[moisture=0]")
+    let dry = rig.server.block_state_for_test(0, 4, -48, 0)
+    assert(dry != 0u32 and dry != dirt)
+    rig.console("summon zombie 8.5 -41 0.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1)
+    rig.server.set_level_game_time_for_test(0, 100)
+    assert(rig.server.setup_mob_nav_for_test(0, ids[0], 8.5, -41.0, 15.5, 0, false))
+    assert(rig.server.block_navigation_clear_for_test(0))
+    rig.server.tick_chunks_for_test(0)
+    assert(rig.server.block_navigation_clear_for_test(0))
+    assert(rig.server.mob_ids_for_test(0) == ids)
+    if rig.server.weather_worker_for_test(0, 20, 0) != none {
+        assert(rig.server.weather_worker_for_test(0, 20, 0) == some(true))
+        assert(rig.server.weather_worker_for_test(0, 0, 0) == some(false))
+    }
+    for x in 4..6 {
+        var changed = 0
+        for y in -48..-32 {
+            for z in 0..16 {
+                let state = rig.server.block_state_for_test(0, x, y, z)
+                assert(state == dry or state == dirt)
+                if state == dirt { changed += 1 }
+            }
+        }
+        assert(changed == 1 or changed == 2, "two rolls at x={x} dried {changed} blocks")
+    }
+    // Both strips are within the path's recompute radius. The first shape change
+    // recomputes the path, the second requests a delay within the same tick.
+    let nav = rig.server.nav_audit_for_test(0)
+    assert(nav.contains("last=100,delayed=true"), "random tick notifications lost: {nav}")
+
+    rig.console("fill 4 -48 0 5 -33 15 air")
+    assert(rig.server.setup_mob_nav_for_test(0, ids[0], 8.5, -41.0, 15.5, 0, false))
+    rig.server.tick_chunks_for_test(0)
+    assert(rig.server.block_navigation_clear_for_test(0))
+    assert(rig.server.mob_ids_for_test(0) == ids)
+    assert(rig.server.nav_audit_for_test(0).contains("last=0,delayed=false"), "unexpected navigation on the quiet pass")
+}
+
 fn test_forced_thunder_and_no_eligible_category(v: Vanilla, rsa: RsaKey) {
     // Deterministic seeds: 322 triggers a thunder strike during an active spawning pass; 695
     // triggers a thunder strike on a pass with no eligible categories (zero spawning RNG draws).
@@ -511,5 +585,6 @@ pub fn main() {
     test_newly_spawned_chicken_seen_by_later_chunk(v, rsa)
     test_forced_thunder_and_no_eligible_category(v, rsa)
     test_split_region_masks_and_thunder_parity(v, rsa)
+    test_random_tick_navigation(v, rsa)
     println("ok")
 }
