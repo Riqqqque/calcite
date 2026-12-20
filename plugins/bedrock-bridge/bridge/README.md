@@ -1,5 +1,7 @@
 # Bedrock plugins for Calcite
 
+For public access, domains, sign-in choices and custom heads, see [Store installation](../README.md#install-the-two-store-files). The steps below describe an isolated Xbox-mode test with loose files. For Java sign-in instead, use [Bridge alone](../README.md#bridge-alone).
+
 This experimental plugin pair runs Geyser inside Calcite. The `bedrock` plugin owns the translator and listener. The `bedrock_identity` plugin binds each verified Xbox login to its own local Java connection. The two plugins share one embedded JVM. There is no separate proxy or Velocity service. The Java listener keeps normal online authentication.
 
 Use Calcite [`8d8a1bb5`](https://github.com/ellipog/calcite/commit/8d8a1bb50fc54ac36b9d13b7d3beebdd34a9d755) or a compatible newer build. See [installation](../README.md#install-the-two-store-files) for the packaged plugins. The server needs the trusted `local:identity` target, `server_started.game_port`, the local chat relay and live service exports. The provider is disabled by default. Both plugins are native code and run with the server’s permissions.
@@ -57,7 +59,7 @@ log-ips=false
 | Variable | Value |
 | --- | --- |
 | `CALCITE_BEDROCK_JAVA_HOME` | Absolute path to the matching x64 HotSpot JDK 21 root |
-| `CALCITE_BEDROCK_BIND` | Active private IPv4 address on this host. The loopback default only tests startup because NetherNet needs a reachable private address for play. |
+| `CALCITE_BEDROCK_BIND` | For this test use an active private IPv4 address on this host. Loopback is useful only for startup checks. Fresh Store installations listen on all IPv4 interfaces by default. |
 | `CALCITE_BEDROCK_PORT` | Optional Bedrock listener port. Defaults to 19132 when absent. Use one to five decimal digits, a value from 1 through 65535 and a port distinct from the Java port. An empty string, whitespace, a sign or a conflicting port prevents startup. |
 | `CALCITE_BEDROCK_LOCAL_TEST` | Leave unset for LAN use. Set to exactly `1` to admit only clients on the same computer and enable fixed diagnostic milestones. Any other value, including an empty string, `0` or whitespace, prevents Bedrock startup. |
 
@@ -65,16 +67,18 @@ log-ips=false
 
 ## Limits and recovery
 
+- On Windows, a hosting panel with a piped console can leave Java waiting for the console reader. If the Bridge startup banner never appears, press Enter once in the console or send a blank line. Verify the banner before joining. This can recur on each unattended start.
+- For Xbox sign-in, use a blank `server-ip=`, `127.0.0.1` or `0.0.0.0`. If Java should be accessible only to the local Bridge, keep it on `127.0.0.1`. Bedrock's public listener has its own address.
 - Never replace a running server’s plugin files. Stop the process and keep a backup of the server, configuration, plugins and world before changing versions.
 - On Linux the bridge needs read access to `/proc/self/cmdline` to distinguish a live server from a replay. If the file is unavailable, the Bedrock worker stays off and Java continues running.
-- This build targets a private IPv4 LAN. Public Internet hosting, forwarded connections and IPv6 listener addresses are outside its scope.
+- This test uses a private IPv4 LAN. For public hosting use the [public settings](../README.md#public-access-and-domains). IPv6 listener addresses are unsupported.
 - Java sees a loopback connection for each translated player. IP-based admission, bans and connection throttles can affect multiple Bedrock players together. Keep this in mind when testing concurrent joins.
-- The [chat adapter](src/java/BedrockInbox.java) sends ordinary Bedrock text over the authenticated bridge. Java players see a labeled, server-delivered message. Java account-based mutes, reporting and commands that need a Java signature have limits. Java chat and its signing checks stay on their normal path. The bridge also delays reads during login until the translator has configured compression.
+- In Xbox mode the [chat adapter](src/java/BedrockInbox.java) sends ordinary Bedrock text over the authenticated bridge. In Java mode chat is read-only with secure profiles. Java players see a labeled, server-delivered message. Java account-based mutes, reporting and commands that need a Java signature have limits. Java chat and its signing checks stay on their normal path. The bridge also delays reads during login until the translator has configured compression.
 - This identity mapping does not provide Java account linking or a global skin upload service. Do not assume Java skin parity.
 
 The server must be online for authentication and may fetch game assets on first startup. Leave the Geyser extensions directory empty. Keep the generated NetherNet identity private and preserve it across restarts. Do not share runtime directories, traces, saved identities or keys.
 
-A first-time guest on a whitelisted server needs an entry for the Xbox account signed in to the Bedrock client. Use the [verified profile lookup](../README.md#whitelist-a-bedrock-player) with the player's exact Xbox gamertag. This works on a private LAN and on the same computer. An uncached guest alias cannot be resolved by Mojang. Use an administrator-reviewed UUID and the mapped name while the server is stopped. Keep the whitelist enabled. Never guess the account from a display name.
+An Xbox-mode guest on a whitelisted server needs an entry for the Xbox account signed in to the Bedrock client. Use the [verified profile lookup](../README.md#whitelist-a-bedrock-player) with the player's exact Xbox gamertag. This works on a private LAN and on the same computer. An uncached guest alias cannot be resolved by Mojang. Use an administrator-reviewed UUID and the mapped name while the server is stopped. Keep the whitelist enabled. Never guess the account from a display name.
 
 Both manifests set `reloadable = false`. Use a full process restart for updates. A JVM cannot be reinitialized safely through plugin reload. To disable the route, clear `local-identity-provider` and restart the process. To roll back, stop the test process, restore the previous plugin files, server and configuration from backup, and check a normal Java login. Preserve the test world's save and player data separately.
 

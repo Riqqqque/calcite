@@ -69,6 +69,8 @@ def main():
         (staged / "calcite.properties").write_text(
             template.replace("@TRUSTED@", ",".join(trusted)), encoding="utf-8", newline="\n")
         shutil.copyfile(HERE / "config/server.properties", staged / "server.properties")
+        # The development world is private even on a new public-by-default release.
+        (plugins / "bedrock/config.toml").write_text('access = "local"\n', encoding="utf-8", newline="\n")
         with (staged / "SHA256SUMS").open("x", encoding="ascii", newline="\n") as index:
             for path in sorted([staged / EXE, *plugins.rglob("*")]):
                 if not path.is_file():

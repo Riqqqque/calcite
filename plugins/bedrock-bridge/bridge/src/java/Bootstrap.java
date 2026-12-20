@@ -2,9 +2,6 @@ package org.calcite.bedrock;
 
 import io.netty.channel.local.LocalAddress;
 import java.io.InputStream;
-import java.net.Inet4Address;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
 import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -58,6 +55,7 @@ public final class Bootstrap implements GeyserBootstrap {
         "bedrock/item_tags.26_30.json");
 
     private static native boolean stopRequested();
+    private static native byte[] pollTexture();
 
     private static void checkStartup() {
         if (stopRequested()) throw STOPPING;
@@ -67,6 +65,11 @@ public final class Bootstrap implements GeyserBootstrap {
     private final int javaPort;
     private final int bedrockPort;
     private final String bind;
+    private final PlayerAccess access;
+    private Path loginFolder;
+    private LanDiscovery discovery;
+    private LearnedHeads learnedHeads;
+    private HeadObserver headObserver;
     private GeyserImpl core;
     private GeyserRemoteConfig config;
     private CommandRegistry commands;
@@ -76,10 +79,11 @@ public final class Bootstrap implements GeyserBootstrap {
 
     private String startupHint = "[Bedrock] Remove standalone Geyser network overrides and external signaling headers.";
 
-    private Bootstrap(int javaPort, int bedrockPort, String bind) {
+    private Bootstrap(int javaPort, int bedrockPort, PlayerAccess access) {
+        this.access = access;
         this.javaPort = javaPort;
         this.bedrockPort = bedrockPort;
-        this.bind = bind;
+        this.bind = access.bind;
     }
 
     public static synchronized void start(int javaPort) throws Exception {
@@ -99,11 +103,12 @@ public final class Bootstrap implements GeyserBootstrap {
                 hint = "[Bedrock] Choose a port in plugins/bedrock/config.toml different from the Java port.";
                 throw new IllegalArgumentException("Use separate game ports");
             }
-            hint = "[Bedrock] Set bind in plugins/bedrock/config.toml to one active private IPv4 address on this host.";
-            String address = bindAddress();
+            hint = "[Bedrock] Check access, bind and advertise in plugins/bedrock/config.toml. Bind must be local. A hostname in advertise needs an IPv4 record.";
+            var access = new PlayerAccess(scope, bindAddress(), advertised, authentication, javaPort,
+                    System.getenv("CALCITE_BEDROCK_LOCAL_TEST"));
             checkStartup();
 
-            hint = "[Bedrock] Check the JDK and install matching bridge, identity and Geyser files.";
+            hint = "[Bedrock] Check JDK 21, Bridge and the pinned Geyser file. Xbox mode also needs matching Identity.";
             Thread.currentThread().setContextClassLoader(Bootstrap.class.getClassLoader());
             System.setProperty("log4j2.shutdownHookEnabled", "false");
             System.setProperty("java.awt.headless", "true");
@@ -115,7 +120,7 @@ public final class Bootstrap implements GeyserBootstrap {
             }
             checkStartup();
             FloodgateSkinUploader.verifyLocalPolicy();
-            boot = new Bootstrap(javaPort, port, address);
+            boot = new Bootstrap(javaPort, port, access);
             boot.open();
             running = boot;
         } catch (Exception | Error failure) {
@@ -150,7 +155,7 @@ public final class Bootstrap implements GeyserBootstrap {
     }
 
     private void open() throws Exception {
-        for (String key : List.of("geyserTransport", "geyserSignalingMode", "geyserStunDiscovery",
+        for (String key : List.of("geyserTransport", "geyserSignalingMode", "geyserStunDiscovery", "geyserStunServers",
                 "geyserAdvertiseAddresses", "geyserWebrtcPort", "geyserSignalingPort",
                 "geyserBroadcastPort", "geyserRaknetPort", "geyserUdpPort", "geyserUdpAddress",
                 "pluginUdpPort", "pluginUdpAddress")) {
@@ -162,12 +167,16 @@ public final class Bootstrap implements GeyserBootstrap {
             throw new IllegalStateException("Remove external signaling headers");
         }
 
-        startupHint = "[Bedrock] Check both plugin directories and their permissions. Keep the Geyser extensions directory empty.";
-        for (Path dir : List.of(PLUGINS, getConfigFolder(), PLUGINS.resolve("bedrock_identity"))) {
+        startupHint = "[Bedrock] Check the plugin directories and their permissions. Keep the Geyser extensions directory empty.";
+        var directories = access.auth == AuthType.ONLINE ? List.of(PLUGINS, getConfigFolder()) :
+                List.of(PLUGINS, getConfigFolder(), PLUGINS.resolve("bedrock_identity"));
+        for (Path dir : directories) {
             if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || !dir.equals(dir.toRealPath())) {
                 throw new IllegalStateException("Unsafe plugin directory");
             }
         }
+        // Never import saved logins from a standalone Geyser installation.
+        if (access.auth == AuthType.ONLINE) loginFolder = Files.createTempDirectory(getConfigFolder(), ".login-");
         Path extensions = getConfigFolder().resolve("extensions");
         if (Files.notExists(extensions, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(extensions);
         if (!Files.isDirectory(extensions, LinkOption.NOFOLLOW_LINKS) || !extensions.equals(extensions.toRealPath())) {
@@ -203,17 +212,38 @@ public final class Bootstrap implements GeyserBootstrap {
         };
 
         commands = new CommandRegistry(core, cloud);
+        boolean learnHeads = autoRegisterHeads && config.gameplay().enableCustomContent();
+        new BridgeMenu(access.auth, learnHeads).install(core, cloud, welcomeMenu);
         checkStartup();
-        identityInstalled = true;
-
-        startupHint = "[Bedrock] Check the identity plugin and local support for private startup files.";
-        Identity.install(core);
-        getSocketAddress();
-        // Identity.keyPath validates the platform-specific file on every read.
-        // Geyser normally reads this file after opening its listener.
-        // Fail before binding if the identity plugin isn't ready.
-
-        new AesKeyProducer().produceFrom(getFloodgateKeyPath());
+        if (access.auth == AuthType.ONLINE) {
+            startupHint = "[Bedrock] Check java_port, server-port, online-mode, enforce-secure-profile and enable-status. Java mode needs a secure loopback listener and no proxy or local identity provider.";
+            JavaTarget.verify(javaPort, Bootstrap::checkStartup);
+            checkStartup();
+        }
+        access.install(core);
+        startupHint = "[Bedrock] Check plugins/bedrock/custom-heads.txt and its permissions.";
+        HeadCatalog heads;
+        try {
+            heads = HeadCatalog.load(getConfigFolder());
+        } catch (IllegalArgumentException invalid) {
+            // The parser reports only fixed messages and line numbers.
+            System.err.println("[Bedrock] custom-heads.txt - " + invalid.getMessage());
+            throw invalid;
+        }
+        if (learnHeads) {
+            startupHint = "[Bedrock] Check learned-heads.txt. Disable auto_register_heads to use only manual entries.";
+            learnedHeads = new LearnedHeads(getConfigFolder(), heads, Bootstrap::pollTexture);
+            heads = learnedHeads.prepare(new HeadCache(getConfigFolder()));
+        }
+        heads.install(core);
+        if (access.auth == AuthType.FLOODGATE) {
+            identityInstalled = true;
+            startupHint = "[Bedrock] Check Bedrock Identity and support for private startup files.";
+            Identity.install(core, access::allows);
+            getSocketAddress();
+            // Validate the key before binding. Geyser would otherwise only log a failed read.
+            new AesKeyProducer().produceFrom(getFloodgateKeyPath());
+        }
         checkStartup();
         starting = true;
 
@@ -226,27 +256,54 @@ public final class Bootstrap implements GeyserBootstrap {
         }
         checkStartup();
 
-        startupHint = "[Bedrock] Check the matching identity plugin, Xbox login validation and local signaling settings.";
-        Identity.keyLoaded();
-        BedrockInbox.install();
+        startupHint = "[Bedrock] Check the sign-in mode, matching plugins and signaling settings.";
+        if (identityInstalled) {
+            Identity.keyLoaded();
+            BedrockInbox.install();
+        } else {
+            BedrockInbox.installJava(core);
+        }
         starting = false;
         var skins = core.getSkinUploader();
-        if (!core.isEnabled() || core.getCipher() == null || core.getMetrics() != null ||
-                skins == null || skins.isAllowSubscribers() || skins.getId() != -1 || skins.getVerifyCode() != null) {
-            throw new IllegalStateException("Bedrock authentication or local service policy unavailable");
+        if (!core.isEnabled() || core.getMetrics() != null || identityInstalled != (core.getCipher() != null) ||
+                identityInstalled != (skins != null) || skins != null && (skins.isAllowSubscribers() ||
+                skins.getId() != -1 || skins.getVerifyCode() != null)) {
+            throw new IllegalStateException("Unexpected Bedrock sign-in or service configuration");
+        }
+        heads.report(getConfigFolder());
+        if (learnedHeads != null) {
+            learnedHeads.start(core.getScheduledThread());
+            headObserver = new HeadObserver(learnedHeads::offer);
+            BedrockInbox.observeHeads(headObserver::observe);
         }
         var listener = core.getNetherNetServer();
         var advertised = listener == null ? null : listener.advertised();
         if (advertised == null || advertised.builtin() == null || advertised.nxs() != null ||
-                advertised.builtin().stun() || config.bedrock().signaling().port() != bedrockPort) {
-            throw new IllegalStateException("Bedrock local signaling unavailable");
+                advertised.builtin().stun() != access.useStun || config.bedrock().signaling().port() != bedrockPort) {
+            throw new IllegalStateException("Bedrock signaling unavailable");
         }
 
         startupHint = "[Bedrock] Check the bridge and identity plugin versions before opening Bedrock logins.";
         cloud.fireRegisterPermissionsEvent();
         checkStartup();
-        Identity.openAdmissions();
-        System.err.println("[Bedrock] Local signaling started with Xbox authentication and protocol 779");
+        if (discoverLan && access.scope == PlayerAccess.Scope.LAN) {
+            startupHint = "[Bedrock] Check the private LAN interface, UDP 7551 and lan_media_port.";
+            discovery = LanDiscovery.start(core, bind, lanMediaPort, primary, secondary);
+            System.err.println("[Bedrock] Experimental LAN discovery ready on UDP 7551.");
+        }
+        checkStartup();
+        if (identityInstalled) Identity.openAdmissions();
+        access.open();
+        if (access.scope == PlayerAccess.Scope.PUBLIC && !access.useStun && access.onlyPrivateAddresses())
+            System.err.println("[Bedrock] The advertised address is private. External players need a reachable public address.");
+        String login = identityInstalled ? "Xbox authentication" : "Java account sign-in";
+        String visibility = switch (access.scope) {
+            case LOCAL -> "This computer only";
+            case LAN -> "Private LAN";
+            case PUBLIC -> "Public";
+        };
+        System.err.println("[Bedrock] " + visibility + " signaling started with " + login + " and protocol 779");
+        System.err.println("[Bedrock] Bedrock port " + bedrockPort + " uses both TCP and UDP.");
         if (LOOPBACK.equals(bind)) {
             System.err.println("[Bedrock] Loopback test only. NetherNet play needs a local network interface.");
         }
@@ -263,7 +320,21 @@ public final class Bootstrap implements GeyserBootstrap {
     }
 
     private void close() throws Exception {
+        access.close();
         if (identityInstalled) Identity.closeAdmissions();
+        try {
+            if (headObserver != null) {
+                BedrockInbox.observeHeads(null);
+                headObserver.close();
+            }
+            if (learnedHeads != null) learnedHeads.close();
+            if (discovery != null) discovery.close();
+        } finally {
+            closeTranslator();
+        }
+    }
+
+    private void closeTranslator() throws Exception {
         try {
             if (core != null) {
                 try {
@@ -279,6 +350,10 @@ public final class Bootstrap implements GeyserBootstrap {
             if (identityInstalled) {
                 identityInstalled = false;
                 Identity.close();
+            } else if (loginFolder != null) {
+                // An unexpected non-empty folder is never cleaned recursively.
+                Files.deleteIfExists(loginFolder);
+                loginFolder = null;
             }
         }
     }
@@ -290,9 +365,9 @@ public final class Bootstrap implements GeyserBootstrap {
         bedrock.node("webrtc-port").raw(0);
         bedrock.node("transport").raw("nethernet");
         bedrock.node("signaling", "mode").raw("builtin");
-        bedrock.node("signaling", "advertise-addresses").raw(List.of(bind));
-        bedrock.node("signaling", "stun-discovery").raw(false);
-        root.node("java", "auth-type").raw("floodgate");
+        bedrock.node("signaling", "advertise-addresses").raw(access.advertised);
+        bedrock.node("signaling", "stun-discovery").raw(access.useStun);
+        root.node("java", "auth-type").raw(access.auth == AuthType.ONLINE ? "online" : "floodgate");
         root.node("java", "address").raw(LOOPBACK);
         root.node("java", "port").raw(javaPort);
         root.node("java", "forward-hostname").raw(false);
@@ -325,15 +400,15 @@ public final class Bootstrap implements GeyserBootstrap {
         var signaling = bedrock.signaling();
         if (!bedrock.address().equals(bind) || bedrock.port() != bedrockPort || bedrock.webrtcPort() != 0 ||
                 bedrock.transport() != GeyserConfig.BedrockConfig.Transport.NETHERNET ||
-                signaling.mode() != GeyserConfig.SignalingConfig.Mode.BUILTIN || signaling.stunDiscovery() ||
-                !signaling.advertiseAddresses().equals(List.of(bind))) {
+                signaling.mode() != GeyserConfig.SignalingConfig.Mode.BUILTIN || signaling.stunDiscovery() != access.useStun ||
+                !signaling.advertiseAddresses().equals(access.advertised)) {
             throw new IllegalStateException("Unexpected NetherNet listener configuration");
         }
         if (!network.validateBedrockLogin() || network.useWaterdogpeForwarding() ||
                 network.preferSignalingProxyAddress() ||
                 !network.signalingTrustedProxies().isEmpty() || !network.haproxyProtocolWhitelistedIps().isEmpty() ||
                 !network.webrtcProxyProtocolRelays().isEmpty() || config.advanced().java().useHaproxyProtocol() ||
-                config.java().authType() != AuthType.FLOODGATE || !LOOPBACK.equals(config.java().address()) ||
+                config.java().authType() != access.auth || !LOOPBACK.equals(config.java().address()) ||
                 config.java().port() != javaPort || config.java().forwardHostname()) {
             throw new IllegalStateException("Unexpected Bedrock authentication configuration");
         }
@@ -345,6 +420,13 @@ public final class Bootstrap implements GeyserBootstrap {
         }
     }
 
+    private static PlayerAccess.Scope scope = PlayerAccess.Scope.LOCAL;
+    private static AuthType authentication = AuthType.FLOODGATE;
+    private static String advertised = "auto";
+    private static boolean welcomeMenu;
+    private static boolean discoverLan;
+    private static boolean autoRegisterHeads;
+    private static int lanMediaPort;
     private static String configuredBind = LOOPBACK;
     private static int configuredPort = 19132;
     private static String primary = "Calcite";
@@ -355,32 +437,25 @@ public final class Bootstrap implements GeyserBootstrap {
     public static synchronized void configure(byte[] encoded) {
         if (attempted) throw new IllegalStateException("Already started");
         String[] fields = new String(encoded, java.nio.charset.StandardCharsets.UTF_8).split("\n", -1);
-        if (fields.length != 5 || !(fields[2].equals("local") || fields[2].equals("lan"))) {
+        if (fields.length != 11 || !fields[7].matches("true|false") || !fields[8].matches("true|false") ||
+                !fields[10].matches("true|false"))
             throw new IllegalArgumentException("Invalid bridge settings");
-        }
         configuredBind = fields[0];
         configuredPort = checkedPort(Integer.parseInt(fields[1]));
-        // Existing test environments may always narrow access to this device.
-        Identity.restrictToDevice(fields[2].equals("local"));
+        scope = PlayerAccess.scope(fields[2]);
         primary = fields[3];
         secondary = fields[4];
-    }
-
-    private static String privateAddress() throws Exception {
-        String found = null;
-        for (NetworkInterface device : NetworkInterface.networkInterfaces().toList()) {
-            if (!device.isUp() || device.isLoopback() || device.isVirtual() || device.isPointToPoint()) continue;
-            for (InetAddress ip : device.inetAddresses().toList()) {
-                if (!(ip instanceof Inet4Address) || !ip.isSiteLocalAddress()) continue;
-                String address = ip.getHostAddress();
-                if (found != null && !found.equals(address)) {
-                    throw new IllegalArgumentException("More than one private address");
-                }
-                found = address;
-            }
-        }
-        if (found == null) throw new IllegalArgumentException("No active private IPv4 address");
-        return found;
+        authentication = switch (fields[5]) {
+            case "xbox" -> AuthType.FLOODGATE;
+            case "java" -> AuthType.ONLINE;
+            default -> throw new IllegalArgumentException("Invalid sign-in mode");
+        };
+        advertised = fields[6];
+        welcomeMenu = Boolean.parseBoolean(fields[7]);
+        discoverLan = Boolean.parseBoolean(fields[8]);
+        lanMediaPort = checkedPort(Integer.parseInt(fields[9]));
+        autoRegisterHeads = Boolean.parseBoolean(fields[10]);
+        if (discoverLan && scope != PlayerAccess.Scope.LAN) throw new IllegalArgumentException("LAN only");
     }
 
     private static int listenerPort() {
@@ -395,24 +470,14 @@ public final class Bootstrap implements GeyserBootstrap {
         return value;
     }
 
-    private static String bindAddress() throws Exception {
+    private static String bindAddress() {
         String raw = System.getProperty("calcite.bedrock.bind", System.getenv("CALCITE_BEDROCK_BIND"));
-        if (raw == null) raw = configuredBind;
-        if (raw.equals("auto")) return privateAddress();
-        if (raw.equals(LOOPBACK)) return LOOPBACK;
-        if (!raw.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) {
-            throw new IllegalArgumentException("Use a private local IPv4 interface");
-        }
-        InetAddress addr = InetAddress.getByName(raw);
-        NetworkInterface device = NetworkInterface.getByInetAddress(addr);
-        if (!(addr instanceof Inet4Address) || !addr.isSiteLocalAddress() ||
-                device == null || !device.isUp()) {
-            throw new IllegalArgumentException("No matching active private interface");
-        }
-        return addr.getHostAddress();
+        return raw == null ? configuredBind : raw;
     }
 
     @Override public SocketAddress getSocketAddress() {
+        // A null local channel selects Geyser's normal Java TCP connection.
+        if (access.auth == AuthType.ONLINE) return null;
         SocketAddress address = Identity.address();
         if (!(address instanceof LocalAddress)) throw new IllegalStateException("No in-process identity channel");
         return address;
@@ -445,7 +510,14 @@ public final class Bootstrap implements GeyserBootstrap {
         if (Thread.currentThread() == launcher) checkStartup();
         return identityInstalled;
     }
-    @Override public Path getFloodgateKeyPath() { return Identity.keyPath(); }
+    @Override public Path getSavedUserLoginsFolder() {
+        if (loginFolder == null) throw new IllegalStateException("Saved logins disabled");
+        return loginFolder;
+    }
+    @Override public Path getFloodgateKeyPath() {
+        if (!identityInstalled) throw new IllegalStateException("Not using Bedrock Identity");
+        return Identity.keyPath();
+    }
     @Override public Path getConfigFolder() { return PLUGINS.resolve("bedrock"); }
     @Override public PlatformType platformType() { return PlatformType.STANDALONE; }
     @Override public GeyserConfig config() { return config; }

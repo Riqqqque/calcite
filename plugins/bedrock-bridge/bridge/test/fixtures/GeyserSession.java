@@ -11,6 +11,7 @@ public final class GeyserSession {
     private DownstreamSession downstream;
     public boolean closed;
     public int disconnects, messages, acknowledgements;
+    public String expectedText = "test";
     public Runnable onMessage = () -> {};
 
     private final Consumer<Packet> sink;
@@ -22,12 +23,15 @@ public final class GeyserSession {
     public GeyserSession(Consumer<Packet> sink) { this.sink = sink; }
     public void sendDownstreamPacket(Packet packet) { sink.accept(packet); }
     public void connect(ClientSession session) { downstream = new DownstreamSession(session); }
+    public io.netty.channel.EventLoop getTickEventLoop() {
+        return downstream.getSession().getChannel().eventLoop();
+    }
     public boolean isClosed() { return closed; }
     public UpstreamSession getUpstream() { return upstream; }
     public DownstreamSession getDownstream() { return downstream; }
     public void disconnect(String reason) { disconnects++; }
     public void sendDownstreamGamePacket(Packet packet) {
-        if (!(packet instanceof ServerboundChatAckPacket)) throw new AssertionError("unexpected outbound packet");
+        if (!(packet instanceof ServerboundChatAckPacket ack) || ack.getOffset() != 1) throw new AssertionError("unexpected outbound packet");
         acknowledgements++;
     }
 }

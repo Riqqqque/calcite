@@ -1,5 +1,7 @@
 # Bedrock services for Calcite plugins
 
+These services require Bedrock Identity with Bridge in Xbox mode. They are unavailable when players use Bridge alone with Java accounts. Use your ordinary Java interface if a lookup is unavailable.
+
 A Calcite plugin can ask whether a player joined through the Bedrock bridge and offer that player a simple menu. These experimental services require the matching patched host and bridge pair for Minecraft Java 26.4.1 (protocol 779), Bedrock 26.71 (protocol 2259) and plugin API 1.1.
 
 | Example | Build targets | In-game behavior |

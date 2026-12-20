@@ -18,13 +18,18 @@ CALX = "0.1.0-nightly.202612191518"
 GEYSER = "98f598a626cdcee4546077f2fb760676fa109750ec58e87c77c10212e70347c0"
 SDK = "30db511e70d3e812ce6702eba01baa098ff41595e40a2895a365242ccd8fe751"
 MANIFESTS = {
-    "bedrock_identity": "13f2c56a682a7d75f5b65229858808efefe0b613875345f4faa5d01762f87f3d",
-    "bedrock": "d3fc09af1f39047f1b8a8ddfd1c9146aee4863883d14b916cad38fe1faa9a024",
+    "bedrock_identity": "e1f50bf14371dc5ea5b905e7f291b0b201c6ee1a1e62ac906c6100b7887b8bda",
+    "bedrock": "128f0aac3bf3fae3cbf928b4221d7b6fc6e5b1a927acbc3088a45bc12cf6a81a",
 }
 JARS = {
-    "bedrock_identity/identity.jar": ("org/calcite/bedrock/Identity", "org/calcite/bedrock/BedrockInbox", "org/calcite/bedrock/BedrockForms",
+    "bedrock_identity/identity.jar": ("org/calcite/bedrock/Identity", "org/calcite/bedrock/BedrockForms",
                                       "org/calcite/bedrock/WhitelistLookup"),
-    "bedrock/bridge.jar": ("org/calcite/bedrock/Bootstrap", "org/geysermc/geyser/skin/FloodgateSkinUploader"),
+    "bedrock/bridge.jar": ("org/calcite/bedrock/Bootstrap", "org/calcite/bedrock/BedrockInbox",
+                                   "org/calcite/bedrock/PlayerAccess", "org/calcite/bedrock/JavaTarget",
+                                   "org/calcite/bedrock/BridgeMenu", "org/calcite/bedrock/HeadCache",
+                                   "org/calcite/bedrock/HeadCatalog", "org/calcite/bedrock/LanDiscovery",
+                                   "org/calcite/bedrock/HeadObserver", "org/calcite/bedrock/LearnedHeads",
+                                   "org/geysermc/geyser/skin/FloodgateSkinUploader"),
 }
 PREVIEW = "bedrock/geyser.jar"
 WINDOWS = sys.platform == "win32"
@@ -136,22 +141,26 @@ def build_java(args, root, env):
     library = root / PREVIEW
     shutil.copyfile(args.geyser, library)
     pin_preview(library)
-    cp = [library]
+    classes = args.work / "classes"
+    classes.mkdir()
+    sources = sorted(file for roots in JARS.values() for file in java_sources(roots))
+    run([args.jdk / "bin" / ("javac" + EXE), "-J-Xmx320m", "-J-XX:ActiveProcessorCount=2",
+         "-proc:none", "-implicit:none", "--release", "21", "-encoding", "UTF-8", "-d", classes,
+         "--class-path", library, *sources], args.work, env)
+    # Identity calls the shared chat reader, but the Java-only runtime must contain
+    # no identity classes. Put each top-level class and its nested types in one JAR.
+    entries = {item.relative_to(classes).as_posix(): item for item in sorted(classes.rglob("*.class"))}
     for path, roots in JARS.items():
         output = root / path
-        classes = args.work / (output.stem + "-classes")
-        classes.mkdir()
-        print("Compiling", output.name, flush=True)
-        run([args.jdk / "bin" / ("javac" + EXE), "-J-Xmx320m", "-J-XX:ActiveProcessorCount=2",
-             "-proc:none", "--release", "21", "-encoding", "UTF-8", "-d", classes, "--class-path",
-             os.pathsep.join(map(str, cp)), *java_sources(roots)], args.work, env)
         with zipfile.ZipFile(output, "x") as jar:
-            for item in sorted(classes.rglob("*.class")):
+            for name in list(entries):
+                if name.removesuffix(".class").split("$", 1)[0] not in roots:
+                    continue
+                item = entries.pop(name)
                 require(plain(item) <= 2 << 20, "Oversized class")
-                jar.writestr(zipfile.ZipInfo(item.relative_to(classes).as_posix()), item.read_bytes(),
-                             compress_type=zipfile.ZIP_DEFLATED)
+                jar.writestr(zipfile.ZipInfo(name), item.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
         verify_java(output, roots)
-        cp.append(output)
+    require(not entries, "Unexpected compiled class")
 
 
 def verify_native(path, name):

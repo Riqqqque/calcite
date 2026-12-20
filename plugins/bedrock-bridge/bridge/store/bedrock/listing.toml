@@ -1,11 +1,11 @@
 [directory]
-summary = "Play on a trusted Calcite LAN from Minecraft for Windows 26.71. Runs Geyser inside Calcite with Bedrock Identity. No client mod or separate proxy required."
+summary = "Join Calcite from Bedrock with Geyser built in. Use Bedrock Identity for Xbox sign-in or sign in with a Java account using Bridge alone."
 category = "utility"
-tags = ["bedrock", "crossplay", "geyser", "lan"]
+tags = ["bedrock", "crossplay", "geyser", "heads"]
 homepage = "https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge"
 source = "https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge/bridge"
 license = "MIT"
-notes = "Preview 0.2.0 for Windows and Linux x64. Install both native bundles, a HotSpot JDK 21 and a Calcite build containing #1255. Bridge checks the downloaded Geyser preview against a pinned SHA-256. Only players on the server computer can join by default."
+notes = "Preview 0.3.0 for Windows and Linux x64. Requires JDK 21 and a server with #1255. Fresh installs accept public connections. Existing access settings stay in place. Bridge verifies a separate Geyser download."
 description_file = "assets/description.md"
 
 [[directory.compatibility]]

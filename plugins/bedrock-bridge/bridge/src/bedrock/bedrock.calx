@@ -2,11 +2,13 @@
 // owns the host table, JNI functions and validation for each plugin.
 // Keys missing in an older file are added by Calcite without replacing the
 // operator's comments. The JVM and listener only read this on a full start.
+import std.bytes
+import std.nbt.{Tag, decode_any}
 import std.toml
 import std.toml.{Toml}
 
 extern "C" fn bridge_read_config(ctx: u64, out: *u8, n: usize) -> i32
-extern "C" fn bridge_settings(home: *const u8, h: usize, settings: *const u8, n: usize, heap: i32, fetch: i32) -> i32
+extern "C" fn bridge_settings(home: *const u8, h: usize, settings: *const u8, n: usize, heap: i32, fetch: i32, java_login_port: i32, heads: i32) -> i32
 extern "C" fn bridge_bad_config(ctx: u64, error: *const u8, n: usize) -> i32
 
 fn text_field(doc: Toml, key: str, limit: usize) -> String ! String {
@@ -27,6 +29,12 @@ fn number(doc: Toml, key: str, low: i32, high: i32) -> i32 ! String {
     return i32.wrap(n)
 }
 
+fn flag(doc: Toml, key: str) -> bool ! String {
+    let field = doc.get(String(key)) else fail "Missing {key}."
+    let Toml.Bool(value) = field else fail "{key} must be true or false."
+    return value
+}
+
 fn settings(ctx: u64) ! String {
     var raw = List<u8>()
     raw.reserve(16384)
@@ -39,7 +47,9 @@ fn settings(ctx: u64) ! String {
     let Toml.Table(entries) = doc.copy() else fail "Expected a TOML table."
     for (key, _) in entries {
         if key != "java_home" and key != "bind" and key != "port" and key != "access" and
-            key != "title" and key != "subtitle" and key != "heap_mib" and key != "download_geyser" {
+            key != "title" and key != "subtitle" and key != "heap_mib" and key != "download_geyser" and
+            key != "authentication" and key != "java_port" and key != "advertise" and key != "welcome_menu" and
+            key != "lan_discovery" and key != "lan_media_port" and key != "auto_register_heads" {
             fail "Unknown setting. Check the key names in the guide."
         }
     }
@@ -48,17 +58,83 @@ fn settings(ctx: u64) ! String {
     let port = try number(doc, "port", 1, 65535)
     let mode = try text_field(doc, "access", 8)
     let heap = try number(doc, "heap_mib", 192, 2048)
-    let download = doc.get(String("download_geyser")) else fail "Missing download_geyser."
-    let Toml.Bool(fetch) = download else fail "download_geyser must be true or false."
+    let fetch = try flag(doc, "download_geyser")
+    let learn = try flag(doc, "auto_register_heads")
+    let menu = try flag(doc, "welcome_menu")
+    let discovery = try flag(doc, "lan_discovery")
+    let media = try number(doc, "lan_media_port", 1024, 65535)
+    if discovery and mode != "lan" { fail "LAN discovery requires access = \"lan\"." }
+    if discovery and (port == 7551 or media == port or media == 7551) {
+        fail "Bedrock, LAN media and UDP discovery (7551) need different ports."
+    }
+    let auth = try text_field(doc, "authentication", 8)
+    if auth != "xbox" and auth != "java" { fail "Set authentication to xbox or java." }
+    let java_port = try number(doc, "java_port", 1, 65535)
+    let advertised = try text_field(doc, "advertise", 253)
+    if advertised.is_empty() { fail "Set advertise to auto, an IPv4 address or a hostname." }
     let title = try text_field(doc, "title", 128)
     let subtitle = try text_field(doc, "subtitle", 128)
-    if mode != "local" and mode != "lan" { fail "Set access to local or lan." }
-    if bind.is_empty() { fail "Set bind to auto or a local private IPv4 address." }
+    if mode != "local" and mode != "lan" and mode != "public" { fail "Set access to public, lan or local." }
+    if mode != "public" and advertised != "auto" { fail "Use advertise = \"auto\" with local or lan access." }
+    if auth == "java" and port == java_port { fail "Choose different Bedrock and Java ports." }
+    if bind.is_empty() { fail "Set bind to auto or an IPv4 address on this server." }
     if title.trim().is_empty() { fail "Choose a nonempty title." }
     let home = java.to_bytes()
-    let opts = "{bind}\n{port}\n{mode}\n{title}\n{subtitle}".to_bytes()
-    if unsafe { bridge_settings(home.as_ptr(), home.len(), opts.as_ptr(), opts.len(), heap, if fetch { 1 } else { 0 }) } != 0 {
+    let opts = "{bind}\n{port}\n{mode}\n{title}\n{subtitle}\n{auth}\n{advertised}\n{menu}\n{discovery}\n{media}\n{learn}".to_bytes()
+    if unsafe { bridge_settings(home.as_ptr(), home.len(), opts.as_ptr(), opts.len(), heap, if fetch { 1 } else { 0 }, if auth == "java" { java_port } else { 0 }, if learn { 1 } else { 0 }) } != 0 {
         fail "Check the Java path, memory limit and listener settings."
+    }
+}
+
+// A block_place event is a proposal. Read the actual head on its owner's
+// next tick, after all vetoes, item checks and block entity writes have run.
+extern "C" fn bridge_head_call(kind: u32, target: u64) -> i32
+extern "C" fn bridge_head_input(ctx: u64, proposal: i32, out: *u8, cap: usize) -> i32
+extern "C" fn bridge_check_head(ctx: u64, player: u64, state: u32, pos: *const u8, n: usize)
+extern "C" fn bridge_queue_texture(value: *const u8, size: usize)
+
+fn texture_property(tag: Tag) -> String? {
+    let Tag.Compound(head) = tag else return none
+    let Tag.Compound(profile) = head.find("profile") else return none
+    let Tag.List(properties) = profile.find("properties") else return none
+    if properties.len() > 16 { return none }
+    var result: String? = none
+    for entry in properties {
+        let Tag.Compound(property) = entry else continue
+        let Tag.String(name) = property.find("name") else continue
+        if name != "textures" { continue }
+        if result != none { return none }
+        let Tag.String(value) = property.find("value") else return none
+        if value.is_empty() or value.len() > 8192 { return none }
+        result = some(value.copy())
+    }
+    return result
+}
+
+fn observe_head(ctx: u64, operation: i32, input_len: u32) {
+    if ((ctx >> 56) & 15) != 1 { return }
+    let size = if operation == 1 { usize(input_len) } else { 32768usize }
+    if size == 0 or size > 32768 { return }
+    var data = List<u8>()
+    data.reserve(size)
+    let n = unsafe { bridge_head_input(ctx, operation, data.as_mut_ptr(), size) }
+    if n <= 0 or usize.wrap(n) > size { return }
+    unsafe { data.set_len(usize.wrap(n)) }
+    var at: usize = 0
+    let ok(tag) = decode_any(data, mut at) else return
+    if at != data.len() { return }
+    if operation == 1 {
+        let Tag.Compound(fields) = tag else return
+        let Tag.Long(player) = fields.find("player") else return
+        let Tag.Int(state) = fields.find("state") else return
+        let Tag.IntArray(pos) = fields.find("pos") else return
+        if state < 0 or pos.len() != 3 { return }
+        var wire = List<u8>()
+        for part in pos { bytes.put_i32_le(mut wire, part) }
+        unsafe { bridge_check_head(ctx, u64.wrap(player), u32.wrap(state), wire.as_ptr(), wire.len()) }
+    } else if let texture = texture_property(tag) {
+        let raw = texture.to_bytes()
+        unsafe { bridge_queue_texture(raw.as_ptr(), raw.len()) }
     }
 }
 
@@ -77,6 +153,11 @@ fn on_load(ctx: u64) -> i32 {
 
 @export_c("calcite_v1_on_call", on_panic: -19)
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    let operation = unsafe { bridge_head_call(kind, target) }
+    if operation != 0 {
+        observe_head(ctx, operation, input_len)
+        return 0
+    }
     return unsafe { bridge_on_call(ctx, kind, target, input_len) }
 }
 

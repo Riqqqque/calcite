@@ -49,7 +49,9 @@ static bool threw(JNIEnv *env);
  * thread must never retain a host context or call the Calcite API. */
 static char configured_home[4096];
 static char heap_option[32] = "-Xmx384m";
-static uint8_t listener_settings[512];
+static uint8_t listener_settings[768];
+static uint16_t java_login_port;
+static bool observe_heads;
 static size_t listener_size;
 #ifdef BEDROCK_BUNDLE
 static bool download_geyser;
@@ -57,16 +59,35 @@ static bool download_geyser;
 
 static const char defaults[] =
     "# Bedrock Bridge. Stop Calcite before editing, then start it again.\n"
-    "# local accepts this computer only. lan accepts signed-in players on your private LAN.\n"
-    "# Use a whitelist on shared networks. Keep Java online mode and secure profiles enabled.\n"
-    "access = \"local\"\n"
-    "# auto chooses a single active private IPv4 address. With multiple interfaces, specify one.\n"
+    "# public accepts signed-in players from the internet. Use lan for a private LAN,\n"
+    "# or local for this computer only. The Calcite whitelist and bans still apply.\n"
+    "access = \"public\"\n"
+    "# xbox uses Bedrock Identity for verified Xbox players. For Bridge alone, choose java.\n"
+    "# In java mode, players must also sign in with an account that owns Java Edition.\n"
+    "authentication = \"xbox\"\n"
+    "# Only for java mode. Match this server's Java port, with online mode enabled.\n"
+    "java_port = 25565\n\n"
+    "# auto listens on all IPv4 interfaces for public servers, one private interface otherwise.\n"
+    "# To restrict the listener, enter an IPv4 address assigned to this machine.\n"
     "bind = \"auto\"\n"
+    "# Players can enter your DNS name without changing this. Public auto uses Geyser STUN.\n"
+    "# To set the advertised IPv4 address yourself, specify one IP or DNS name instead.\n"
+    "advertise = \"auto\"\n"
     "# The port Bedrock players enter. Pick a different port from the Java listener.\n"
+    "# For external players, make this port reachable over BOTH TCP and UDP.\n"
     "port = 19132\n\n"
+    "# Optional experimental LAN listing for signed clients. Requires access = \"lan\".\n"
+    "# Uses UDP 7551 for discovery and a separate UDP media port. Keep both LAN-only.\n"
+    "lan_discovery = false\n"
+    "lan_media_port = 19133\n\n"
     "# Shown in the Bedrock server list. Each line can use up to 128 UTF-8 bytes.\n"
     "title = \"Calcite\"\n"
     "subtitle = \"Bedrock Bridge\"\n\n"
+    "# Remember texture hashes from placed heads and include them in the next startup pack.\n"
+    "# Add manual entries to custom-heads.txt. Automatic entries go to learned-heads.txt.\n"
+    "auto_register_heads = true\n"
+    "# Offer quick actions and server details when a player first joins.\n"
+    "welcome_menu = false\n\n"
     "# Leave empty to use JAVA_HOME. Otherwise enter the absolute path to 64-bit JDK 21.\n"
     "# Use single quotes around Windows paths, or use forward slashes.\n"
     "java_home = \"\"\n"
@@ -80,12 +101,27 @@ int32_t bridge_read_config(uint64_t ctx, uint8_t *out, size_t cap) {
     if (!api || api->fn_count <= 89 ||
         api->struct_size < offsetof(CalciteHostV1, config_write_default) + sizeof(api->config_write_default) ||
         !api->config_write_default || !api->config_read) return CALCITE_V1_STATUS_BAD_LAYOUT;
-    int32_t rc = api->config_write_default(api->host, ctx, (const uint8_t *)defaults, sizeof(defaults) - 1);
+    /* A new installation is public. Never widen a pre-existing partial
+     * configuration that predates the access setting. The host keeps any
+     * explicit value, including local and lan from 0.2.0. */
+    int32_t length = api->config_read(api->host, ctx, out, cap);
+    if (length < 0) return length;
+    char merged[sizeof(defaults)];
+    memcpy(merged, defaults, sizeof(defaults));
+    if (length > 0) {
+        char *access = strstr(merged, "access = \"public\"");
+        if (!access) return CALCITE_V1_STATUS_BAD_ARGUMENT;
+        memcpy(access, "access = \"local\" ", sizeof("access = \"public\"") - 1);
+    }
+    int32_t rc = api->config_write_default(api->host, ctx, (const uint8_t *)merged, sizeof(merged) - 1);
     if (rc != CALCITE_V1_STATUS_OK) return rc < 0 ? rc : CALCITE_V1_STATUS_BAD_ARGUMENT;
     return api->config_read(api->host, ctx, out, cap);
 }
 
-int32_t bridge_settings(const uint8_t *home, size_t h, const uint8_t *options, size_t n, int32_t heap, int32_t fetch) {
+int32_t bridge_settings(const uint8_t *home, size_t h, const uint8_t *options, size_t n, int32_t heap, int32_t fetch, int32_t online_port, int32_t heads) {
+    if (heads != 0 && heads != 1) return -1;
+    observe_heads = heads != 0;
+    if (online_port < 0 || online_port > UINT16_MAX) return -1;
     if (fetch != 0 && fetch != 1) return -1;
     if (h >= sizeof(configured_home) || !options || !n || n > sizeof(listener_settings) ||
         (h && (!home || memchr(home, 0, h))) || heap < 192 || heap > 2048) return -1;
@@ -94,6 +130,7 @@ int32_t bridge_settings(const uint8_t *home, size_t h, const uint8_t *options, s
     snprintf(heap_option, sizeof(heap_option), "-Xmx%dm", (int)heap);
     memcpy(listener_settings, options, n);
     listener_size = n;
+    java_login_port = (uint16_t)online_port;
 #ifdef BEDROCK_BUNDLE
     download_geyser = fetch != 0;
 #endif
@@ -286,9 +323,110 @@ static jboolean JNICALL stop_requested(JNIEnv *env, jclass cls) {
     return should_stop() ? JNI_TRUE : JNI_FALSE;
 }
 
-static bool bind_stop_check(JNIEnv *env, jclass bootstrap) {
-    JNINativeMethod method = {"stopRequested", "()Z", (void *)stop_requested};
-    jint status = (*env)->RegisterNatives(env, bootstrap, &method, 1);
+/* Keep host calls on Calcite's callback thread. A task follows its player,
+ * so a disconnect can cancel the read and an ownership change cannot load
+ * a chunk. Only the JVM worker decodes textures or writes the cache. */
+#define HEAD_TASK 1u
+#define HEAD_CAPACITY 128u
+struct Texture {
+    size_t size;
+    uint8_t data[];
+};
+static struct Texture *head_queue[HEAD_CAPACITY];
+static size_t head_start, head_count;
+static bool head_overflow;
+
+int32_t bridge_head_call(uint32_t kind, uint64_t target) {
+    if (!observe_heads) return 0;
+    if (kind == CALCITE_V1_CALL_KIND_EVENT && target == CALCITE_V1_EVENT_BLOCK_PLACE) return 1;
+    if (kind == CALCITE_V1_CALL_KIND_TASK && target == HEAD_TASK) return 2;
+    return 0;
+}
+
+static bool player_head(uint64_t ctx, uint32_t state) {
+    uint8_t name[192];
+    int32_t n = api->block_state_name(api->host, ctx, state, name, sizeof(name));
+    if (n <= 0 || n >= (int32_t)sizeof(name)) return false;
+    name[n] = 0;
+    char *properties = strchr((char *)name, '[');
+    if (properties) *properties = 0;
+    const char *base = (const char *)name;
+    if (!strncmp(base, "minecraft:", 10)) base += 10;
+    return !strcmp(base, "player_head") || !strcmp(base, "player_wall_head");
+}
+
+void bridge_check_head(uint64_t ctx, uint64_t player, uint32_t state, const uint8_t *pos, size_t n) {
+    if (!observe_heads || !pos || n != 12 || !player_head(ctx, state)) return;
+    uint8_t location[40], capture[20];
+    if (api->player_location(api->host, ctx, player, location, sizeof(location)) != (int32_t)sizeof(location)) return;
+    memcpy(capture, location, 8);
+    memcpy(capture + 8, pos, 12);
+    uint64_t task;
+    api->task_schedule(api->host, ctx, CALCITE_V1_TASK_OWNER_PLAYER, player,
+                       1, 0, HEAD_TASK, capture, sizeof(capture), &task);
+}
+
+int32_t bridge_head_input(uint64_t ctx, int32_t operation, uint8_t *out, size_t cap) {
+    if (!observe_heads || !out || cap > 32768) return 0;
+    if (operation == 1) {
+        if (api->event_cancelled(api->host, ctx) != 0) return 0;
+        return api->invocation_input(api->host, ctx, out, cap);
+    }
+    if (operation != 2) return 0;
+    uint8_t capture[20];
+    if (api->invocation_input(api->host, ctx, capture, sizeof(capture)) != (int32_t)sizeof(capture)) return 0;
+    uint64_t world = 0;
+    for (unsigned i = 0; i < 8; ++i) world |= (uint64_t)capture[i] << (8 * i);
+    uint32_t state;
+    if (api->block_get(api->host, ctx, world, capture + 8, 12, &state) ||
+        !player_head(ctx, state)) return 0;
+    return api->block_entity_nbt_read(api->host, ctx, world, capture + 8, 12, out, cap);
+}
+
+void bridge_queue_texture(const uint8_t *value, size_t n) {
+    if (!value || !n || n > 8192) return;
+    struct Texture *texture = malloc(sizeof(*texture) + n);
+    if (!texture) return;
+    texture->size = n;
+    memcpy(texture->data, value, n);
+    lock();
+    if (launched && !stopping && !finished && head_count < HEAD_CAPACITY) {
+        head_queue[(head_start + head_count++) % HEAD_CAPACITY] = texture;
+        texture = NULL;
+    } else if (head_count == HEAD_CAPACITY) {
+        head_overflow = true;
+    }
+    unlock();
+    free(texture);
+}
+
+static jbyteArray JNICALL poll_texture(JNIEnv *env, jclass cls) {
+    (void)cls;
+    struct Texture *texture = NULL;
+    lock();
+    bool overflow = head_overflow;
+    head_overflow = false;
+    if (head_count) {
+        texture = head_queue[head_start];
+        head_queue[head_start] = NULL;
+        head_start = (head_start + 1) % HEAD_CAPACITY;
+        head_count--;
+    }
+    unlock();
+    if (overflow) note("Custom head queue filled. Some textures may need manual registration.");
+    if (!texture) return NULL;
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)texture->size);
+    if (bytes) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)texture->size, (const jbyte *)texture->data);
+    free(texture);
+    return bytes;
+}
+
+static bool bind_stop_check(JNIEnv *env, jclass bootstrap, bool bundle) {
+    JNINativeMethod methods[] = {
+        {"stopRequested", "()Z", (void *)stop_requested},
+        {"pollTexture", "()[B", (void *)poll_texture}
+    };
+    jint status = (*env)->RegisterNatives(env, bootstrap, methods, bundle ? 1 : 2);
     return !threw(env) && status == JNI_OK;
 }
 
@@ -299,11 +437,12 @@ static jclass entry_point(JNIEnv *env) {
 #ifdef BEDROCK_BUNDLE
     jclass loader = (*env)->DefineClass(env, "org/calcite/bedrock/Bundle", NULL,
                                         (const jbyte *)bundle_class, (jsize)sizeof(bundle_class));
-    if (threw(env) || !loader || !bind_stop_check(env, loader)) return NULL;
-    jmethodID load = (*env)->GetStaticMethodID(env, loader, "load", "(Z)Ljava/lang/Class;");
+    if (threw(env) || !loader || !bind_stop_check(env, loader, true)) return NULL;
+    jmethodID load = (*env)->GetStaticMethodID(env, loader, "load", "(ZZ)Ljava/lang/Class;");
     if (threw(env) || !load) return NULL;
     return (jclass)(*env)->CallStaticObjectMethod(env, loader, load,
-                                                 download_geyser ? JNI_TRUE : JNI_FALSE);
+                                                 download_geyser ? JNI_TRUE : JNI_FALSE,
+                                                 java_login_port ? JNI_TRUE : JNI_FALSE);
 #else
     return (*env)->FindClass(env, "org/calcite/bedrock/Bootstrap");
 #endif
@@ -311,8 +450,8 @@ static jclass entry_point(JNIEnv *env) {
 
 static void launch(uint16_t java_port) {
 #ifndef BEDROCK_BUNDLE
-    if (!regular_file(BRIDGE_JAR) || !regular_file(GEYSER_JAR) || !regular_file(IDENTITY_JAR)) {
-        note("Missing one of bridge.jar, geyser.jar or the identity plugin's identity.jar.");
+    if (!regular_file(BRIDGE_JAR) || !regular_file(GEYSER_JAR) || (!java_login_port && !regular_file(IDENTITY_JAR))) {
+        note("Check bridge.jar and geyser.jar. Xbox mode also needs Bedrock Identity's identity.jar.");
         return;
     }
 #endif
@@ -341,7 +480,8 @@ static void launch(uint16_t java_port) {
         /* No loose server files on the application loader's search path. */
         {"-Djava.class.path=plugins/bedrock/.no-class-path", NULL},
 #else
-        {"-Djava.class.path=" BRIDGE_JAR SEP GEYSER_JAR SEP IDENTITY_JAR, NULL},
+        {java_login_port ? "-Djava.class.path=" BRIDGE_JAR SEP GEYSER_JAR :
+                           "-Djava.class.path=" BRIDGE_JAR SEP GEYSER_JAR SEP IDENTITY_JAR, NULL},
 #endif
         {"-Djava.awt.headless=true", NULL},
         {"-Dio.netty.eventLoopThreads=2", NULL},
@@ -380,7 +520,7 @@ static void launch(uint16_t java_port) {
             jmethodID stop = (*env)->GetStaticMethodID(env, bootstrap, "stop", "()V");
             if (threw(env) || !stop) {
                 note("Bootstrap.stop() is missing.");
-            } else if (!bind_stop_check(env, bootstrap) || !apply_settings(env, bootstrap)) {
+            } else if (!bind_stop_check(env, bootstrap, false) || !apply_settings(env, bootstrap)) {
                 note("The Bedrock bridge and native plugin must be updated together.");
             } else if (!should_stop()) {
                 (*env)->CallStaticVoidMethod(env, bootstrap, start, (jint)java_port);
@@ -461,13 +601,29 @@ int32_t bridge_on_load(uint64_t ctx) {
     int32_t status = api->event_subscribe(api->host, ctx, CALCITE_V1_EVENT_SERVER_STARTED,
                                           CALCITE_V1_PRIORITY_NORMAL, &sub);
     if (status < 0) return status;
+    if (observe_heads) {
+        if (api->fn_count <= 90 || api->struct_size < offsetof(CalciteHostV1, task_schedule) +
+            sizeof(api->task_schedule) || !api->task_schedule || !api->block_get ||
+            !api->block_entity_nbt_read || !api->player_location || !api->block_state_name ||
+            !api->event_cancelled) return CALCITE_V1_STATUS_BAD_LAYOUT;
+        status = api->event_subscribe(api->host, ctx, CALCITE_V1_EVENT_BLOCK_PLACE,
+                                      CALCITE_V1_PRIORITY_OBSERVE, &sub);
+        if (status < 0) return status;
+    }
     return api->event_subscribe(api->host, ctx, CALCITE_V1_EVENT_SERVER_STOPPING,
                                 CALCITE_V1_PRIORITY_NORMAL, &sub);
 }
 
-/* A single game_port TAG_Int in an unnamed network NBT compound. No defaults
- * for unconfigured or older hosts. Zero denotes an absent or invalid listener. */
+/* Normal server starts have an empty NBT compound. Only the active identity
+ * provider gets a port from this host version. Never fall back between modes. */
 static uint16_t started_game_port(uint64_t ctx, uint32_t input_len) {
+    if (java_login_port) {
+        uint8_t empty[2];
+        if (input_len != sizeof(empty) ||
+            api->invocation_input(api->host, ctx, empty, sizeof(empty)) != (int32_t)sizeof(empty) ||
+            empty[0] != 10 || empty[1] != 0) return 0;
+        return java_login_port;
+    }
     static const uint8_t key[] = {10, 3, 0, 9, 'g','a','m','e','_','p','o','r','t'};
     uint8_t data[sizeof(key) + 4 + 1];
     if (input_len != sizeof(data)) return 0;
@@ -484,8 +640,10 @@ int32_t bridge_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t in
         if (!normal_launch()) return 0;
         uint16_t port = started_game_port(ctx, input_len);
         if (!port) {
-            static const char msg[] = "Bedrock Bridge needs a server with local identity support, trusted-plugins=bedrock,bedrock_identity and local-identity-provider=bedrock_identity. See the setup guide.";
-            api->log(api->host, ctx, CALCITE_V1_LOG_LEVEL_ERROR, (const uint8_t *)msg, sizeof(msg) - 1);
+            const char *msg = java_login_port
+                ? "Bedrock Bridge java login needs the regular online-mode listener. Leave local-identity-provider empty."
+                : "Bedrock Bridge xbox login needs a build containing #1255, trusted-plugins=bedrock,bedrock_identity and local-identity-provider=bedrock_identity. For Java accounts only, set authentication to java in plugins/bedrock/config.toml.";
+            api->log(api->host, ctx, CALCITE_V1_LOG_LEVEL_ERROR, (const uint8_t *)msg, strlen(msg));
             return 0;
         }
         bool failed = false;
@@ -516,6 +674,11 @@ int32_t bridge_on_unload(uint64_t ctx) {
     signal_change();
     await_cleanup();
     bool overdue = launched && !finished;
+    for (size_t i = 0; i < HEAD_CAPACITY; ++i) {
+        free(head_queue[i]);
+        head_queue[i] = NULL;
+    }
+    head_count = 0;
     unlock();
     if (overdue) {
         static const char msg[] = "Bedrock cleanup exceeded 3.5 seconds. Fully restart Calcite before reconnecting.";

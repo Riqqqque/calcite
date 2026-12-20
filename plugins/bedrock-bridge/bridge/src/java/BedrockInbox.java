@@ -7,6 +7,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.local.LocalChannel;
 import io.netty.util.AttributeKey;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
@@ -15,9 +16,14 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
+import org.geysermc.geyser.GeyserImpl;
+import org.geysermc.geyser.api.event.EventRegistrar;
+import org.geysermc.geyser.api.event.bedrock.SessionDisconnectEvent;
+import org.geysermc.geyser.api.network.AuthType;
 import org.geysermc.geyser.registry.Registries;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.translator.protocol.PacketTranslator;
+import org.geysermc.geyser.translator.protocol.java.JavaLoginFinishedTranslator;
 import org.geysermc.geyser.translator.protocol.java.JavaPlayerChatTranslator;
 import org.geysermc.geyser.translator.text.MessageTranslator;
 import org.geysermc.mcprotocollib.network.Session;
@@ -27,6 +33,7 @@ import org.geysermc.mcprotocollib.network.event.session.PacketSendingEvent;
 import org.geysermc.mcprotocollib.network.event.session.SessionAdapter;
 import org.geysermc.mcprotocollib.network.packet.Packet;
 import org.geysermc.mcprotocollib.network.packet.PacketRegistry;
+import org.geysermc.mcprotocollib.network.session.ClientNetworkSession;
 import org.geysermc.mcprotocollib.protocol.ClientListener;
 import org.geysermc.mcprotocollib.protocol.MinecraftProtocol;
 import org.geysermc.mcprotocollib.protocol.codec.MinecraftCodec;
@@ -39,6 +46,8 @@ import org.geysermc.mcprotocollib.protocol.packet.common.serverbound.Serverbound
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundChatPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundLoginPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundPlayerChatPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.level.ClientboundBlockEntityDataPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.level.ClientboundLevelChunkWithLightPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundChatAckPacket;
 import org.geysermc.mcprotocollib.protocol.packet.login.clientbound.ClientboundLoginFinishedPacket;
 import org.geysermc.mcprotocollib.protocol.packet.login.serverbound.ServerboundLoginAcknowledgedPacket;
@@ -67,7 +76,7 @@ final class BedrockInbox extends ChannelOutboundHandlerAdapter {
         return state == RETIRED ? null : state;
     }
     private static final Reader READER = new Reader();
-    private static volatile boolean installed;
+    private static volatile AuthType installed;
 
     private final MinecraftProtocol protocol;
     private boolean pending;
@@ -112,7 +121,28 @@ final class BedrockInbox extends ChannelOutboundHandlerAdapter {
     // The registry belongs to the embedded translator. Install once before
     // accepting any accounts and reject another translator in this JVM.
     static synchronized void install() {
-        if (installed || MinecraftCodec.CODEC.getProtocolVersion() != 779) {
+        installChat(new Delivery());
+        installed = AuthType.FLOODGATE;
+    }
+
+    static synchronized void installJava(GeyserImpl core) {
+        var config = core.config().java();
+        var translators = Registries.JAVA_PACKET_TRANSLATORS;
+        if (config.authType() != AuthType.ONLINE || !"127.0.0.1".equals(config.address()) ||
+            config.port() < 1 || config.port() > 65535 ||
+            !(translators.get(ClientboundLoginFinishedPacket.class) instanceof JavaLoginFinishedTranslator original) ||
+            original.getClass() != JavaLoginFinishedTranslator.class) {
+            throw new IllegalStateException("Unexpected Java login translator");
+        }
+        var login = new JavaLogin(original, config.port());
+        installChat(new JavaChat());
+        translators.register(ClientboundLoginFinishedPacket.class, login);
+        core.eventBus().subscribe(login, SessionDisconnectEvent.class, login::disconnected);
+        installed = AuthType.ONLINE;
+    }
+
+    private static void installChat(PacketTranslator<ClientboundPlayerChatPacket> recipient) {
+        if (installed != null || MinecraftCodec.CODEC.getProtocolVersion() != 779) {
             throw new IllegalStateException("Unexpected chat protocol or duplicate adapter");
         }
         var game = MinecraftCodec.CODEC.getCodec(ProtocolState.GAME);
@@ -123,19 +153,117 @@ final class BedrockInbox extends ChannelOutboundHandlerAdapter {
             translators.get(Received.class) != null) {
             throw new IllegalStateException("Unexpected player chat registration");
         }
-        var recipient = new Delivery();
         translators.register(Received.class, recipient);
         translators.register(ClientboundPlayerChatPacket.class, recipient);
         game.registerClientbound(id, ClientboundPlayerChatPacket.class, READER);
-        installed = true;
     }
 
-    static boolean ready() { return installed; }
+    // A direct Java login never grants readiness to the local identity provider.
+    static boolean ready() { return installed == AuthType.FLOODGATE; }
+
+    // The translator runs synchronously in Geyser's session listener. Its packet has
+    // no source channel. Snapshot the play window and require the following
+    // MCProtocolLib listener to confirm the source before delivery. A reconnect
+    // or new play login between the two callbacks invalidates the old window.
+    static final class JavaChat extends PacketTranslator<ClientboundPlayerChatPacket> {
+        @Override public void translate(GeyserSession player, ClientboundPlayerChatPacket packet) {
+            if (player.isClosed() || player.getUpstream().isClosed()) return;
+            var downstream = player.getDownstream();
+            Session session = downstream == null ? null : downstream.getSession();
+            Channel client = session == null ? null : session.getChannel();
+            if (client == null || !client.isActive() || retired(client)) return;
+            if (!(packet instanceof Received frame) || frame.source != null || client.attr(ONLINE).get() == null) {
+                player.disconnect("Unexpected player chat");
+                return;
+            }
+            frame.bind(session, client);
+        }
+    }
+
+    static final class JavaLogin extends PacketTranslator<ClientboundLoginFinishedPacket> implements EventRegistrar {
+        private final PacketTranslator<ClientboundLoginFinishedPacket> original;
+        private final int port;
+        private final Delivery delivery = new Delivery(true);
+
+        JavaLogin(PacketTranslator<ClientboundLoginFinishedPacket> original, int port) {
+            this.original = original;
+            this.port = port;
+        }
+
+        // The normal protocol listener has completed Java login. Attach before the
+        // stock translator requests the first client settings. Never reorder the
+        // protocol listeners, inspect credentials or intercept outbound chat.
+        @Override public void translate(GeyserSession player, ClientboundLoginFinishedPacket login) {
+            var downstream = player.getDownstream();
+            Session session = downstream == null ? null : downstream.getSession();
+            Channel client = session == null ? null : session.getChannel();
+            if (player.isClosed() || player.getUpstream().isClosed() ||
+                !(session instanceof ClientNetworkSession) || session.getPacketProtocol().getCodec() != MinecraftCodec.CODEC ||
+                client == null || client instanceof LocalChannel || !client.isActive() || retired(client) ||
+                !(client.remoteAddress() instanceof InetSocketAddress remote) || remote.getAddress() == null ||
+                !"127.0.0.1".equals(remote.getAddress().getHostAddress()) || remote.getPort() != port ||
+                client.attr(ONLINE).setIfAbsent(true) != null) {
+                player.disconnect("Unexpected Java connection");
+                return;
+            }
+            client.closeFuture().addListener(done -> retire(client));
+            session.addListener(new SessionAdapter() {
+                private boolean active(Session source) {
+                    var current = player.getDownstream();
+                    return source == session && session.getChannel() == client && current != null &&
+                        current.getSession() == session && client.isActive() && !retired(client) &&
+                        !player.isClosed() && !player.getUpstream().isClosed();
+                }
+
+                @Override public void packetSending(PacketSendingEvent event) {
+                    if (event.getPacket() instanceof ServerboundClientInformationPacket && active(event.getSession()))
+                        requestFiltering(event);
+                }
+
+                @Override public void packetReceived(Session source, Packet packet) {
+                    if (!active(source)) return;
+                    if (packet instanceof ClientboundLoginPacket) beginPlay(client);
+                    if (packet instanceof Received frame) {
+                        if (frame.source != source || frame.client != client) {
+                            player.disconnect("Unexpected chat recipient");
+                            return;
+                        }
+                        delivery.translate(player, frame);
+                    } else observePacket(client, packet);
+                }
+            });
+            original.translate(player, login);
+        }
+
+        void disconnected(SessionDisconnectEvent event) {
+            if (!(event.connection() instanceof GeyserSession player)) return;
+            var downstream = player.getDownstream();
+            var session = downstream == null ? null : downstream.getSession();
+            Channel client = session == null ? null : session.getChannel();
+            if (client != null && client.attr(ONLINE).get() != null) retire(client);
+        }
+    }
+
+    private static final AttributeKey<Boolean> ONLINE = AttributeKey.valueOf(BedrockInbox.class, "online");
+    private static volatile Consumer<Packet> heads;
+
+    static void observeHeads(Consumer<Packet> observer) { heads = observer; }
+
+    private static void observePacket(Channel client, Packet packet) {
+        var observer = heads;
+        if (observer == null || !(packet instanceof ClientboundBlockEntityDataPacket ||
+            packet instanceof ClientboundLevelChunkWithLightPacket) || !client.isActive() || current(client) == null) return;
+        try {
+            observer.accept(packet);
+        } catch (RuntimeException | LinkageError ignored) {
+            // Optional appearance hints must never interrupt play.
+        }
+    }
 
     // Called only after the ordinary Bedrock identity and both ends of the
     // in-process connection match, before the Java login is sent.
     static boolean attach(Session session, Channel client, String name, long xuid) {
-        if (!installed || !(client instanceof LocalChannel) || session.getChannel() != client ||
+        if (!ready() || !(client instanceof LocalChannel) || session.getChannel() != client ||
             !client.isActive() || !client.eventLoop().inEventLoop() ||
             session.getPacketProtocol().getCodec() != MinecraftCodec.CODEC) return false;
         PacketRegistry game = session.getPacketProtocol().getCodec().getCodec(ProtocolState.GAME);
@@ -165,9 +293,9 @@ final class BedrockInbox extends ChannelOutboundHandlerAdapter {
             @Override public void packetReceived(Session source, Packet packet) {
                 // Calcite starts a new last-seen window upon every play login,
                 // including a return to play after registry synchronization.
-                if (source == session && packet instanceof ClientboundLoginPacket) {
-                    beginPlay(client);
-                }
+                if (source != session || session.getChannel() != client) return;
+                if (packet instanceof ClientboundLoginPacket) beginPlay(client);
+                observePacket(client, packet);
             }
         });
         return true;
@@ -408,6 +536,14 @@ final class BedrockInbox extends ChannelOutboundHandlerAdapter {
     }
 
     static final class Delivery extends PacketTranslator<ClientboundPlayerChatPacket> {
+        private final boolean direct;
+        Delivery() { this(false); }
+        private Delivery(boolean direct) { this.direct = direct; }
+
+        private boolean owns(Channel channel) {
+            return direct ? channel != null && channel.attr(ONLINE).get() != null : channel instanceof LocalChannel;
+        }
+
         @Override public void translate(GeyserSession player, ClientboundPlayerChatPacket incoming) {
             Received packet = incoming instanceof Received received ? received : null;
             try {
@@ -416,7 +552,7 @@ final class BedrockInbox extends ChannelOutboundHandlerAdapter {
                 Session session = packet.source;
                 Channel channel = packet.client;
                 var receipts = packet.window;
-                if (!(channel instanceof LocalChannel) || receipts == null ||
+                if (!owns(channel) || receipts == null ||
                     current(channel) != receipts || !open(player, session, channel)) throw invalid();
                 Runnable deliver = packet.visible == null ? null : () -> {
                     if (current(channel) != receipts || !open(player, session, channel)) throw invalid();

@@ -135,7 +135,7 @@ final class Bundle {
             var request = (javax.net.ssl.HttpsURLConnection) java.net.URI.create(GEYSER_URL).toURL().openConnection();
             request.setUseCaches(false);
             request.setInstanceFollowRedirects(false);
-            request.setRequestProperty("User-Agent", "Calcite-Bedrock-Bridge/0.2.0");
+            request.setRequestProperty("User-Agent", "Calcite-Bedrock-Bridge/0.3.0");
             request.setConnectTimeout(2400);
             request.setReadTimeout(2400);
             Path temp = Files.createTempFile(folder, "geyser-", ".tmp");
@@ -164,16 +164,19 @@ final class Bundle {
         return file;
     }
 
-    static Class<?> load(boolean allowDownload) throws Exception {
+    static Class<?> load(boolean allowDownload, boolean javaLogin) throws Exception {
         Path cache = directory(directory(PLUGINS, "bedrock"), "runtime");
-        Path provider = find("identity.jar");
-        Path library = Path.of("cache", "plugins", "bundles", digest(provider, MAX_PACKAGE), LIBRARY)
-                .toAbsolutePath().normalize();
-        if (!digest(library, MAX_PACKAGE).equals("@NATIVE@"))
-            throw new IOException("Wrong identity provider build");
-        Path identity;
-        try (ZipFile zip = new ZipFile(provider.toFile())) {
-            identity = component(zip, PREFIX + "identity.jar", "@IDENTITY@", MAX_ADAPTER, cache);
+        Path library = null;
+        Path identity = null;
+        if (!javaLogin) {
+            Path provider = find("identity.jar");
+            library = Path.of("cache", "plugins", "bundles", digest(provider, MAX_PACKAGE), LIBRARY)
+                    .toAbsolutePath().normalize();
+            if (!digest(library, MAX_PACKAGE).equals("@NATIVE@"))
+                throw new IOException("Wrong identity provider build");
+            try (ZipFile zip = new ZipFile(provider.toFile())) {
+                identity = component(zip, PREFIX + "identity.jar", "@IDENTITY@", MAX_ADAPTER, cache);
+            }
         }
         Path bridge;
         try (ZipFile zip = new ZipFile(find("bridge.jar").toFile())) {
@@ -181,12 +184,16 @@ final class Bundle {
         }
         Path geyser = geyser(allowDownload);
         // The adapter provides the local-only skin policy. It must precede Geyser.
-        var loader = new URLClassLoader(new URL[] {
-            bridge.toUri().toURL(), geyser.toUri().toURL(), identity.toUri().toURL()
-        }, ClassLoader.getPlatformClassLoader());
+        var urls = new java.util.ArrayList<URL>();
+        urls.add(bridge.toUri().toURL());
+        urls.add(geyser.toUri().toURL());
+        if (!javaLogin) urls.add(identity.toUri().toURL());
+        var loader = new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
         Thread.currentThread().setContextClassLoader(loader);
-        Class<?> account = loader.loadClass("org.calcite.bedrock.Identity");
-        account.getMethod("bundledLibrary", Path.class).invoke(null, library);
+        if (!javaLogin) {
+            Class<?> account = loader.loadClass("org.calcite.bedrock.Identity");
+            account.getMethod("bundledLibrary", Path.class).invoke(null, library);
+        }
         return loader.loadClass("org.calcite.bedrock.Bootstrap");
     }
 }

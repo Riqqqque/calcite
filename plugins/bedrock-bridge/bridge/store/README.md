@@ -10,7 +10,7 @@ Run from `plugins/bedrock-bridge/bridge`. Use absolute paths without parent-dire
 
 ```sh
 python -B store.py stage --calx "$CALX" --sdk "$SDK" --jdk "$JDK" --geyser "$GEYSER" --work "$WORK" --output "$STAGE"
-python -I -B test/run.py --jdk "$JDK" --geyser "$GEYSER" --identity "$STAGE/identity.jar"
+python -I -B test/run.py --jdk "$JDK" --geyser "$GEYSER" --identity "$STAGE/identity.jar" --bridge "$STAGE/bridge.jar"
 ```
 
 The commands work in a POSIX shell and in PowerShell with variables set in that shell. Check the output for both native libraries, both adapter JARs and `SHA256SUMS`. Transfer each complete staging folder privately. Keep the Windows and Linux folders separate.

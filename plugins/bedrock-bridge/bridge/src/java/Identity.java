@@ -49,12 +49,7 @@ public final class Identity implements EventRegistrar {
     private static volatile Identity current;
     private static final String LOCAL_TEST_ENV = "CALCITE_BEDROCK_LOCAL_TEST";
     private static final boolean LOCAL_TEST = "1".equals(System.getenv(LOCAL_TEST_ENV));
-    private static volatile boolean localOnly = true;
-
-    static synchronized void restrictToDevice(boolean required) {
-        if (current != null) throw new IllegalStateException("Already active");
-        localOnly = required || LOCAL_TEST;
-    }
+    private final java.util.function.Predicate<java.net.InetAddress> allowedPeer;
 
     private static Path bundled;
 
@@ -63,17 +58,6 @@ public final class Identity implements EventRegistrar {
         if (current != null || bundled != null || !library.isAbsolute())
             throw new IllegalStateException("Invalid provider path");
         bundled = library;
-    }
-
-    static boolean allowedPeer(java.net.InetAddress address, boolean local) {
-        try {
-            if (!(address instanceof java.net.Inet4Address)) return false;
-            if (address.isLoopbackAddress()) return true;
-            return address.isSiteLocalAddress() &&
-                (!local || java.net.NetworkInterface.getByInetAddress(address) != null);
-        } catch (java.net.SocketException failed) {
-            return false;
-        }
     }
 
     private static void trace(String milestone) {
@@ -114,11 +98,12 @@ public final class Identity implements EventRegistrar {
     private Object keyId;
     private java.nio.channels.FileChannel keyHandle;
 
-    private Identity(GeyserImpl core) {
+    private Identity(GeyserImpl core, java.util.function.Predicate<java.net.InetAddress> allowedPeer) {
+        this.allowedPeer = java.util.Objects.requireNonNull(allowedPeer);
         this.core = core;
     }
 
-    static synchronized void install(GeyserImpl core) throws Exception {
+    static synchronized void install(GeyserImpl core, java.util.function.Predicate<java.net.InetAddress> allowedPeer) throws Exception {
         if (current != null) throw new IllegalStateException("Identity already active");
         if (!LOCAL_TEST && System.getenv(LOCAL_TEST_ENV) != null) {
             System.err.println("[Bedrock] Set CALCITE_BEDROCK_LOCAL_TEST to exactly 1 or unset it for LAN play.");
@@ -133,7 +118,7 @@ public final class Identity implements EventRegistrar {
         System.load(nativeFile.toString());
         if (!ready()) throw new IllegalStateException("Identity provider not registered");
 
-        Identity server = new Identity(core);
+        Identity server = new Identity(core, allowedPeer);
         current = server;
 
         server.createKey(plugins.resolve("bedrock_identity"));
@@ -342,9 +327,9 @@ public final class Identity implements EventRegistrar {
         if (accepting && !stopping && ready() && BedrockInbox.ready() && event.remoteServer().authType() == AuthType.FLOODGATE &&
             event.connection() instanceof GeyserSession player && !player.isClosed() && player.getAuthData() != null) {
             trace("Translator reported authenticated login");
-            if (player.getSocketAddress() == null || !allowedPeer(player.getSocketAddress().getAddress(), localOnly)) {
-                trace("Declined nonlocal client");
-                event.setCancelled(true, localOnly ? "This computer only" : "Private LAN only");
+            if (player.getSocketAddress() == null || !allowedPeer.test(player.getSocketAddress().getAddress())) {
+                trace("Declined client outside configured access");
+                event.setCancelled(true, "This connection is outside the configured access policy.");
                 return;
             }
             String account = player.xuid();
