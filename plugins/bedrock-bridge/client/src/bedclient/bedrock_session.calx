@@ -1,0 +1,10 @@
+// Lookup on bedrock_identity in GlobalCtx. Treat any other result or error
+// as unknown. This is a presentation hint and cannot grant permissions.
+import calcite.attrs.{service_fn}
+
+pub const BEDROCK_SESSION_VERIFIED: i32 = 1
+
+@service_fn(service: "bedrock_session", version: "1.0.0", index: 0, answer: "i32")
+pub struct BedrockSession {
+    pub player: u64
+}

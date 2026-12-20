@@ -1,0 +1,17 @@
+{
+  "sdk": {
+    "abi.calx": "37a45f6c890f390ec06c67afd5f9a1e65b36a26d37c6149cb6e94cb1dbba102e",
+    "attrs.calx": "466004f6e2ac5a90cdb20688f0ac0fd77fc277b2a038315fe5bb8b9cd01beeb3",
+    "calcite.calx": "2d6e17a00c809f4b12fee67ec25d3f7977eb1bc5957fd7054817727aff660f64",
+    "calx.toml": "53da928dfcd8f54e499851599cd95181c13ec483f72247c8ce70dca14f1c0862",
+    "include/calcite_v1.h": "30db511e70d3e812ce6702eba01baa098ff41595e40a2895a365242ccd8fe751",
+    "kit.calx": "538e42ca4332906bf58567acb4af697a9a2b4d7c0c35ef17fa1486ee8fda6c27",
+    "native/calcite_v1_native.c": "3d2cf18aaeced5cb36e275fc88c10ae072f399070736fdddce893c704ca567a6"
+  },
+  "bedrock_menu": {
+    "bedrock_menu.calx": "6233c97be459b808aaabeec18b50af6966ce38a6862dcab79c5e36fe290eea93",
+    "bedrock_menu.toml": "aae77445d206565518a1191d29eba1fd9822a85725ce8ae74413052cb2dbeb1f",
+    "bedrock_ui.calx": "03a4e4e2ef5f5df8e0765c7150a07cc8c838ebe707cec927d7662667370c8e82",
+    "calx.toml": "3f45b806bab64c65a2cdf0e6cd7383806f35de38900dcb048c2065165d59f566"
+  }
+}

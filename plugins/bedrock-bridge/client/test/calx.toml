@@ -1,0 +1,7 @@
+[package]
+name = "caller_checks"
+version = "0.1.0"
+
+[c]
+sources = ["host.c"]
+include = ["../sdk/include"]

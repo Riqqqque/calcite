@@ -1,0 +1,276 @@
+// bedrock_ui and bedrock_session use Calcite's service envelope and typed NBT.
+// The adapter owns verified sessions. Only a committed UI task can show a form.
+import std.bytes
+import std.nbt.{Tag, decode_any, encode_any}
+
+extern "C" fn bridge_on_load(ctx: u64) -> i32
+extern "C" fn bridge_on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32
+extern "C" fn bridge_on_unload(ctx: u64) -> i32
+
+extern "C" fn bridge_ui_input(ctx: u64, kind: u32, target: u64, out: *u8, n: usize) -> i32
+extern "C" fn bridge_ui_output(ctx: u64, data: *const u8, n: usize) -> i32
+extern "C" fn bridge_ui_schedule(ctx: u64, data: *const u8, n: usize) -> i32
+extern "C" fn bridge_session_target(target: u64) -> i32
+extern "C" fn bridge_session_allowed(caller: *const u8, n: usize) -> i32
+extern "C" fn bridge_ui_event(target: u64) -> i32
+extern "C" fn bridge_ui_join(ctx: u64, player: u64) -> i32
+extern "C" fn bridge_ui_quit(player: u64)
+extern "C" fn bridge_ui_online(ctx: u64, player: u64) -> i32
+extern "C" fn bridge_ui_allowed(caller: *const u8, n: usize) -> i32
+extern "C" fn bridge_ui_flags(player: u64, caller: *const u8, n: usize) -> i32
+extern "C" fn bridge_ui_ticket(player: u64, caller: *const u8, n: usize) -> u64
+extern "C" fn bridge_ui_poll(player: u64, caller: *const u8, n: usize, ticket: u64) -> i32
+extern "C" fn bridge_ui_commit(player: u64, caller: *const u8, n: usize, ticket: u64, text: *const u8, size: usize) -> i32
+extern "C" fn bridge_ui_cancel(player: u64, ticket: u64)
+
+const EVENT: u32 = 0
+const TASK: u32 = 2
+const SERVICE: u32 = 5
+const JOIN: i32 = 3
+const QUIT: i32 = 4
+const BAD_ARGUMENT: i32 = -1
+const WRONG_SCOPE: i32 = -5
+const NOT_FOUND: i32 = -9
+const DENIED: i32 = -10
+const MAX_ARGS: usize = 2048
+const MAX_FRAME: usize = 2117
+
+struct Request {
+    op: u32
+    caller: List<u8>
+    player: u64
+    ticket: u64 = 0
+    text: List<u8> = List<u8>()
+}
+
+fn valid_player(player: u64) -> bool {
+    return player >> 56 == 1 and ((player >> 32) & 0xffffff) != 0
+}
+
+fn valid_ticket(ticket: u64) -> bool {
+    return ticket != 0 and ticket >> 63 == 0
+}
+
+fn read_input(ctx: u64, kind: u32, target: u64, n: usize) -> List<u8> ! i32 {
+    if n == 0 { fail BAD_ARGUMENT }
+    var data = List<u8>()
+    data.reserve(n)
+    let got = unsafe { bridge_ui_input(ctx, kind, target, data.as_mut_ptr(), n) }
+    if got < 0 { fail got }
+    if usize.wrap(got) != n { fail BAD_ARGUMENT }
+    unsafe { data.set_len(n) }
+    return data
+}
+
+fn output(ctx: u64, value: Tag) -> i32 {
+    var data = List<u8>()
+    encode_any(value, mut data)
+    return unsafe { bridge_ui_output(ctx, data.as_ptr(), data.len()) }
+}
+
+// Reject unrecognized fields, duplicates and unbounded list counts before
+// asking the standard NBT reader to allocate anything on a caller's behalf.
+fn skip_text(data: List<u8>, at: mut usize) -> bool {
+    if at + 2 > data.len() { return false }
+    let n = (usize(data[at]) << 8) | usize(data[at + 1])
+    at += 2
+    if n > data.len() - at { return false }
+    at += n
+    return true
+}
+
+fn shape(data: List<u8>, start: usize, op: u32) -> bool {
+    if start >= data.len() or data[start] != 10 { return false }
+    var at = start + 1
+    var seen: u32 = 0
+    let wanted: u32 = if op == 0 { 1 } else if op == 1 { 15 } else { 17 }
+    while at < data.len() {
+        let tag = data[at]
+        at += 1
+        if tag == 0 { return seen == wanted and at == data.len() }
+        let begin = at + 2
+        if not skip_text(data, mut at) or at - begin > 7 { return false }
+        let key = String.from_utf8(data[begin..at]) else return false
+        let bit: u32 = match key {
+            "player" => 1,
+            "title" => 2,
+            "body" => 4,
+            "buttons" => 8,
+            "request" => 16,
+            _ => return false,
+        }
+        if (wanted & bit) == 0 or (seen & bit) != 0 { return false }
+        seen |= bit
+        if bit == 1 or bit == 16 {
+            if tag != 4 or at + 8 > data.len() { return false }
+            at += 8
+        } else if bit == 8 {
+            if tag != 9 or at + 5 > data.len() or data[at] != 8 { return false }
+            if data[at + 1] != 0 or data[at + 2] != 0 or data[at + 3] != 0 { return false }
+            let count = usize(data[at + 4])
+            if count == 0 or count > 8 { return false }
+            at += 5
+            for _ in 0..count {
+                if not skip_text(data, mut at) { return false }
+            }
+        } else if tag != 8 or not skip_text(data, mut at) {
+            return false
+        }
+    }
+    return false
+}
+
+// The native adapter receives ordinary UTF-8, with one big-endian u16 byte
+// length per string. The first two strings are the title and body.
+fn push_text(out: mut List<u8>, s: String, body: bool) -> bool {
+    if s.len() > (if body { 512usize } else { 64usize }) or (not body and s.is_empty()) { return false }
+    for ch in s.runes() {
+        let n = u32(ch)
+        if body and n == 10 { continue }
+        if n < 32 or (n >= 127 and n <= 159) or n == 0xa7 or n == 0x61c or n == 0x200e or n == 0x200f or
+            (n >= 0x202a and n <= 0x202e) or (n >= 0x2066 and n <= 0x2069) { return false }
+    }
+    out.push(u8.wrap(s.len() >> 8))
+    out.push(u8.wrap(s.len()))
+    out.extend(s.to_bytes())
+    return true
+}
+
+fn request(data: List<u8>, session: bool = false) -> Request ! i32 {
+    if data.len() < 6 or data.len() > MAX_FRAME { fail BAD_ARGUMENT }
+    // The host inserts the immediate caller ID ahead of the caller's bytes.
+    let size = usize(data[4])
+    var at = 5 + size
+    if size == 0 or size > 64 or at >= data.len() or data.len() - at > MAX_ARGS { fail BAD_ARGUMENT }
+    let caller = data[5..at]
+    let allowed = if session {
+        unsafe { bridge_session_allowed(caller.as_ptr(), caller.len()) }
+    } else {
+        unsafe { bridge_ui_allowed(caller.as_ptr(), caller.len()) }
+    }
+    if allowed != 1 { fail DENIED }
+    let op = bytes.u32_le(data, 0)
+    if op > 2 or (session and op != 0) { fail NOT_FOUND }
+    if not shape(data, at, op) { fail BAD_ARGUMENT }
+    let ok(Tag.Compound(fields)) = decode_any(data, mut at) else fail BAD_ARGUMENT
+    if at != data.len() { fail BAD_ARGUMENT }
+    let Tag.Long(raw) = fields.find("player") else fail BAD_ARGUMENT
+    let player = u64.wrap(raw)
+    if not valid_player(player) { fail BAD_ARGUMENT }
+    var result = Request { op: op, caller: caller, player: player }
+    if op == 1 {
+        let Tag.String(title) = fields.find("title") else fail BAD_ARGUMENT
+        let Tag.String(body) = fields.find("body") else fail BAD_ARGUMENT
+        let Tag.List(buttons) = fields.find("buttons") else fail BAD_ARGUMENT
+        if not push_text(mut result.text, title, false) or not push_text(mut result.text, body, true) { fail BAD_ARGUMENT }
+        for b in buttons {
+            let Tag.String(label) = b else fail BAD_ARGUMENT
+            if not push_text(mut result.text, label, false) { fail BAD_ARGUMENT }
+        }
+    } else if op == 2 {
+        let Tag.Long(ticket) = fields.find("request") else fail BAD_ARGUMENT
+        if ticket <= 0 { fail BAD_ARGUMENT }
+        result.ticket = u64.wrap(ticket)
+    }
+    return result
+}
+
+fn serve(ctx: u64, data: List<u8>, r: Request) -> i32 {
+    let live = unsafe { bridge_ui_online(ctx, r.player) } == 1
+    if r.op == 0 {
+        let flags = if live { unsafe { bridge_ui_flags(r.player, r.caller.as_ptr(), r.caller.len()) } } else { 0 }
+        return output(ctx, Tag.Int(flags))
+    }
+    if r.op == 2 {
+        let choice = if live { unsafe { bridge_ui_poll(r.player, r.caller.as_ptr(), r.caller.len(), r.ticket) } } else { -2 }
+        return output(ctx, Tag.Int(choice))
+    }
+    if not live { return output(ctx, Tag.Long(0)) }
+    let ticket = unsafe { bridge_ui_ticket(r.player, r.caller.as_ptr(), r.caller.len()) }
+    if not valid_ticket(ticket) { return output(ctx, Tag.Long(0)) }
+    // The host drops a task on outer failure. The unsent reservation then
+    // expires in the native adapter without ever reaching the client.
+    var captures = List<u8>()
+    bytes.put_u64_le(mut captures, ticket)
+    captures.extend(data)
+    let scheduled = unsafe { bridge_ui_schedule(ctx, captures.as_ptr(), captures.len()) }
+    let result = if scheduled < 0 { scheduled } else { output(ctx, Tag.Long(i64.wrap(ticket))) }
+    if result < 0 { unsafe { bridge_ui_cancel(r.player, ticket) } }
+    return result
+}
+
+fn deliver(ctx: u64, data: List<u8>) {
+    if data.len() < 14 or data.len() > MAX_FRAME + 8 { return }
+    let ticket = bytes.u64_le(data, 0)
+    if not valid_ticket(ticket) { return }
+    let ok(r) = request(data[8..]) else return
+    if r.op != 1 { return }
+    if unsafe { bridge_ui_online(ctx, r.player) } == 1 {
+        let sent = unsafe { bridge_ui_commit(r.player, r.caller.as_ptr(), r.caller.len(), ticket, r.text.as_ptr(), r.text.len()) }
+        if sent == 1 { return }
+    }
+    unsafe { bridge_ui_cancel(r.player, ticket) }
+}
+
+fn session_event(ctx: u64, target: u64, n: usize) {
+    if ((ctx >> 56) & 15) != 1 or n == 0 or n > 1048576 { return }
+    let id = unsafe { bridge_ui_event(target) }
+    if id != JOIN and id != QUIT { return }
+    let ok(data) = read_input(ctx, EVENT, target, n) else return
+    var at: usize = 0
+    let ok(Tag.Compound(fields)) = decode_any(data, mut at) else return
+    if at != n { return }
+    let Tag.Long(raw) = fields.find("player") else return
+    let player = u64.wrap(raw)
+    if not valid_player(player) { return }
+    if id == JOIN {
+        _ = unsafe { bridge_ui_join(ctx, player) }
+    } else {
+        unsafe { bridge_ui_quit(player) }
+    }
+}
+
+@export_c("calcite_v1_on_load", on_panic: -19)
+fn on_load(ctx: u64) -> i32 {
+    return unsafe { bridge_on_load(ctx) }
+}
+
+@export_c("calcite_v1_on_call", on_panic: -19)
+fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind == EVENT {
+        session_event(ctx, target, usize(input_len))
+        return 0
+    }
+    if kind != TASK and kind != SERVICE {
+        return unsafe { bridge_on_call(ctx, kind, target, input_len) }
+    }
+    if ((ctx >> 56) & 15) != 2 { return WRONG_SCOPE }
+    let n = usize(input_len)
+    if n > (if kind == TASK { MAX_FRAME + 8 } else { MAX_FRAME }) { return BAD_ARGUMENT }
+    let data = match read_input(ctx, kind, target, n) {
+        ok(v) => v,
+        err(e) => return e,
+    }
+    if kind == TASK {
+        if target != 1 { return NOT_FOUND }
+        deliver(ctx, data)
+        return 0
+    }
+    // Read-only callers learn only whether this exact player is verified.
+    // Never consult form availability, reserve a ticket or schedule work here.
+    let session = unsafe { bridge_session_target(target) } == 1
+    return match request(data, session) {
+        ok(r) => if session {
+            let verified = unsafe { bridge_ui_online(ctx, r.player) } == 1
+            output(ctx, Tag.Int(if verified { 1 } else { 0 }))
+        } else {
+            serve(ctx, data, r)
+        },
+        err(e) => e,
+    }
+}
+
+@export_c("calcite_v1_on_unload", on_panic: -19)
+fn on_unload(ctx: u64) -> i32 {
+    return unsafe { bridge_on_unload(ctx) }
+}

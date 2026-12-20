@@ -1,0 +1,27 @@
+// Shared typed declarations for the optional bedrock_identity service.
+// Look up by plugin ID in GlobalCtx. Treat a missing service as unsupported.
+import calcite.attrs.{service_fn}
+
+pub const BEDROCK_VERIFIED: i32 = 1
+pub const BEDROCK_SIMPLE_FORM: i32 = 2
+pub const BEDROCK_CLOSED: i32 = -2
+pub const BEDROCK_PENDING: i32 = -1
+
+@service_fn(service: "bedrock_ui", version: "1.0.0", index: 0, answer: "i32")
+pub struct BedrockFeatures {
+    pub player: u64
+}
+
+@service_fn(service: "bedrock_ui", version: "1.0.0", index: 1, answer: "u64")
+pub struct BedrockShow {
+    pub player: u64
+    pub title: String
+    pub body: String
+    pub buttons: List<String>
+}
+
+@service_fn(service: "bedrock_ui", version: "1.0.0", index: 2, answer: "i32")
+pub struct BedrockPoll {
+    pub player: u64
+    pub request: u64
+}

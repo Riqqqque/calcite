@@ -1,0 +1,20 @@
+// Keep host calls inside a bound Calx plugin invocation. The C implementation
+// owns the host table, JNI functions and validation for each plugin.
+extern "C" fn bridge_on_load(ctx: u64) -> i32
+extern "C" fn bridge_on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32
+extern "C" fn bridge_on_unload(ctx: u64) -> i32
+
+@export_c("calcite_v1_on_load", on_panic: -19)
+fn on_load(ctx: u64) -> i32 {
+    return unsafe { bridge_on_load(ctx) }
+}
+
+@export_c("calcite_v1_on_call", on_panic: -19)
+fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return unsafe { bridge_on_call(ctx, kind, target, input_len) }
+}
+
+@export_c("calcite_v1_on_unload", on_panic: -19)
+fn on_unload(ctx: u64) -> i32 {
+    return unsafe { bridge_on_unload(ctx) }
+}

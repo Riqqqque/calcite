@@ -1,0 +1,6 @@
+id = "bedclient"
+name = "Bedrock session check"
+version = "0.1.0"
+api_version = "1.1"
+reloadable = false
+capabilities = ["commands", "messaging"]

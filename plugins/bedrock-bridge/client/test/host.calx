@@ -1,0 +1,31 @@
+// Load the exact native library with Calx's runtime, then bind the test ABI.
+import std.c.{CLibrary}
+import std.env.{variable}
+import std.plugin.{Heap, bind}
+
+extern "C" fn run_cases(binding: u64, load: u64, call: u64, unload: u64) -> i32
+extern "C" fn failed_line() -> i32
+
+fn run(binding: u64, load: u64, call: u64, unload: u64) -> i32 {
+    return unsafe { run_cases(binding, load, call, unload) }
+}
+
+fn main() {
+    let lib = unsafe { CLibrary.open(variable("TEST_GUEST")!) }!
+    unsafe {
+        bind(lib)!
+        lib.symbol("calx_init").to_fn<extern "C" fn()>()()
+        let abi = lib.symbol("calcite_v1_plugin_abi").to_fn<extern "C" fn() -> u32>()()
+        assert(abi == 0x10001)
+    }
+    let binding = unsafe { u64(lib.symbol("calcite_v1_bind").addr()) }
+    let load = unsafe { u64(lib.symbol("calcite_v1_on_load").addr()) }
+    let call = unsafe { u64(lib.symbol("calcite_v1_on_call").addr()) }
+    let unload = unsafe { u64(lib.symbol("calcite_v1_on_unload").addr()) }
+    let heap = Heap.new(8 * 1024 * 1024)
+    let count = heap.run(|| run(binding, load, call, unload), fuel: 10000000)!
+    let line = unsafe { failed_line() }
+    assert(count > 0, "native caller failed {count} at host.c line {line}")
+    unsafe { lib.close() }
+    println("{count} native caller cases passed")
+}

@@ -1,0 +1,8 @@
+id = "bedrock_identity"
+name = "Bedrock Identity"
+version = "0.1.0"
+api_version = "1.1"
+mc_version = "26.4.1"
+protocol = [779]
+reloadable = false
+capabilities = ["providers", "auth", "events", "messaging"]

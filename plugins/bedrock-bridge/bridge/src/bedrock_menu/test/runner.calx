@@ -1,0 +1,31 @@
+// Appended only to the isolated test executable, never the plugin.
+extern "C" fn probe_bind() -> i32
+extern "C" fn probe_cases() -> i32
+extern "C" fn probe_begin(which: i32)
+extern "C" fn probe_step() -> u32
+extern "C" fn probe_target() -> u64
+extern "C" fn probe_size() -> u32
+extern "C" fn probe_done() -> i32
+
+fn main() {
+    let bound = unsafe { probe_bind() }
+    assert(bound == 1, "bind")
+    let loaded = calcite_v1_on_load(0x1200000000000001)
+    assert(loaded == 0, "load {loaded}")
+    let count = unsafe { probe_cases() }
+    for i in 0..count {
+        unsafe { probe_begin(i) }
+        for _ in 0..70 {
+            let kind = unsafe { probe_step() }
+            if kind == 0 { break }
+            let target = unsafe { probe_target() }
+            let size = unsafe { probe_size() }
+            let token: u64 = if kind == 3 { 0x0100000000000001 } else { 0x0200000000000001 }
+            let rc = calcite_v1_on_call(token, kind, target, size)
+            assert(rc == 0, "case {i} kind {kind} returned {rc}")
+        }
+        let fault = unsafe { probe_done() }
+        assert(fault == 0, "case {i} failed at probe.c line {fault}")
+    }
+    println("{count} menu consumer cases passed")
+}

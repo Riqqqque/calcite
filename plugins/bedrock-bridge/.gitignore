@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.jar
+*.class
+*.dll
+*.so
+*.wasm
+*.pdb
+*.key
+*.pem
+*.log
+*.zip

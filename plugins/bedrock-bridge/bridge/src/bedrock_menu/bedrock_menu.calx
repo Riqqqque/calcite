@@ -1,0 +1,82 @@
+import bedrock_ui.{BEDROCK_PENDING, BEDROCK_SIMPLE_FORM, BEDROCK_VERIFIED, BedrockFeatures, BedrockPoll, BedrockShow}
+import calcite.{AbiError, FEATURE_SERVICES, GlobalCtx, Player, RegionCtx, STATUS_BAD_LAYOUT}
+import calcite.attrs.{command, message, nbt, plugin, task}
+import calcite.kit.{Delivery, Nbt, Source, TaskOn, Text, To, from_bytes, tell, to_bytes}
+
+@plugin(id: "bedrock_menu", name: "Bedrock menu example", version: "0.1.0", api: "1.1")
+pub struct BedrockMenu {
+    open: OpenMenu
+    poll: PollMenu
+    tip: Tip
+}
+
+@nbt
+pub struct Waiting {
+    pub player: u64
+    pub request: u64
+    pub remaining: i32
+}
+
+@message(region: "show_tip")
+pub struct Tip {
+    pub player: u64
+    pub choice: i32
+}
+
+fn fallback() -> Text {
+    return Text.plain("Wooden planks come from logs. Use four planks to make a crafting table.")
+}
+
+// Only the player who asked can get this menu. Its buttons carry no commands.
+@command("bedmenu")
+pub fn open_menu(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Run this command in game.")
+    if not (try ctx.has_feature(FEATURE_SERVICES)) { return fallback() }
+    let ok(service) = BedrockFeatures.lookup(ctx, String("bedrock_identity")) else return fallback()
+    let query = BedrockFeatures { player: p.raw }
+    let ok(flags) = query.call(ctx, service) else return fallback()
+    if (flags & BEDROCK_VERIFIED) == 0 { return fallback() }
+    if (flags & BEDROCK_SIMPLE_FORM) == 0 {
+        return Text.plain("The menu is unavailable right now. Try again shortly.")
+    }
+    let menu = BedrockShow {
+        player: p.raw,
+        title: String("Crafting tips"),
+        body: String("What do you want to make?"),
+        buttons: [String("Wooden planks"), String("Crafting table")],
+    }
+    let ok(ticket) = menu.call(ctx, service) else return fallback()
+    if ticket == 0 or ticket > 0x7fffffffffffffffu64 { return fallback() }
+    let state = Waiting { player: p.raw, request: ticket, remaining: 65 }
+    _ = try PollMenu.after(ctx, TaskOn.Global, 5, 0, to_bytes(state.to_nbt()))
+    return Text.plain("Menu requested.")
+}
+
+// A single chain of one-shot tasks ends on the first terminal response.
+// A stale player, service failure or out-of-range index never selects a button.
+@task
+pub fn poll_menu(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    let ok(state) = Waiting.from_nbt(try from_bytes(captures)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    let p = Player { raw: state.player }
+    if not (try ctx.player_online(p)) { return }
+    let ok(service) = BedrockPoll.lookup(ctx, String("bedrock_identity")) else return
+    let poll = BedrockPoll { player: p.raw, request: state.request }
+    let ok(choice) = poll.call(ctx, service) else return
+    if choice == BEDROCK_PENDING and state.remaining > 1 {
+        let next = Waiting { player: p.raw, request: state.request, remaining: state.remaining - 1 }
+        _ = try PollMenu.after(ctx, TaskOn.Global, 10, 0, to_bytes(next.to_nbt()))
+    } else if choice == 0 or choice == 1 {
+        let tip = Tip { player: p.raw, choice: choice }
+        try tip.send(ctx, To.Player(p), Delivery {})
+    }
+}
+
+fn show_tip(ctx: RegionCtx, tip: Tip) ! AbiError {
+    let p = Player { raw: tip.player }
+    if not (try ctx.player_online(p)) { return }
+    if tip.choice == 0 {
+        try tell(ctx, p, Text.plain("Place a log in the crafting grid to make four planks."))
+    } else if tip.choice == 1 {
+        try tell(ctx, p, Text.plain("Fill a 2 by 2 crafting grid with wooden planks."))
+    }
+}

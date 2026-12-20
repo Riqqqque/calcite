@@ -1,0 +1,28 @@
+import bedrock_session.{BEDROCK_SESSION_VERIFIED, BedrockSession}
+import calcite.{FEATURE_SERVICES, GlobalCtx, Player}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, call_service}
+import std.nbt.{Tag}
+
+@plugin(id: "bedclient", name: "Bedrock session check", version: "0.1.0", api: "1.1")
+pub struct BedClient {
+    check: CheckClient
+}
+
+fn verified(ctx: GlobalCtx, player: Player) -> bool {
+    let ok(true) = ctx.has_feature(FEATURE_SERVICES) else return false
+    let ok(service) = BedrockSession.lookup(ctx, String("bedrock_identity")) else return false
+    let query = BedrockSession { player: player.raw }
+    // The SDK's i32 reader also accepts shorts and bytes. Require the exact wire type.
+    let ok(Tag.Int(value)) = call_service(ctx, service, BedrockSession.index(), query.to_nbt()) else return false
+    return value == BEDROCK_SESSION_VERIFIED
+}
+
+@command("bedclient")
+pub fn check_client(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("Run this command in game.")
+    if verified(ctx, player) {
+        return Text.plain("You are connected through the Bedrock bridge.")
+    }
+    return Text.plain("Your client type is unknown.")
+}
