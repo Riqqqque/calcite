@@ -1,6 +1,6 @@
 id = "bedrock"
-name = "Bedrock"
-version = "0.1.0"
+name = "Bedrock Bridge"
+version = "0.2.0"
 api_version = "1.1"
 mc_version = "26.4.1"
 protocol = [779]
@@ -8,4 +8,4 @@ reloadable = false
 capabilities = ["events"]
 
 [dependencies]
-bedrock_identity = "*"
+bedrock_identity = "0.2.0"

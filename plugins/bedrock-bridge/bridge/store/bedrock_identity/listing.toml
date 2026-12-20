@@ -1,0 +1,15 @@
+[directory]
+summary = "Match a verified Xbox sign-in to a Calcite profile, relay labeled chat and let approved plugins show Bedrock forms. Requires Bedrock Bridge on a trusted LAN."
+category = "library"
+tags = ["bedrock", "crossplay", "identity", "forms"]
+homepage = "https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge"
+source = "https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge/bridge"
+license = "MIT"
+notes = "Preview 0.2.0 for Windows and Linux x64. Install with Bedrock Bridge 0.2.0 on a Calcite build containing #1255. A verified session applies to one local login. Session checks and forms have separate allowlists, both empty by default."
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+players = "no_client_install"

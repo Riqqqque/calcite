@@ -49,12 +49,28 @@ public final class Identity implements EventRegistrar {
     private static volatile Identity current;
     private static final String LOCAL_TEST_ENV = "CALCITE_BEDROCK_LOCAL_TEST";
     private static final boolean LOCAL_TEST = "1".equals(System.getenv(LOCAL_TEST_ENV));
+    private static volatile boolean localOnly = true;
 
-    private static boolean sameComputer(GeyserSession player) {
+    static synchronized void restrictToDevice(boolean required) {
+        if (current != null) throw new IllegalStateException("Already active");
+        localOnly = required || LOCAL_TEST;
+    }
+
+    private static Path bundled;
+
+    /** Called once by the package loader with the verified, already active native provider. */
+    public static synchronized void bundledLibrary(Path library) {
+        if (current != null || bundled != null || !library.isAbsolute())
+            throw new IllegalStateException("Invalid provider path");
+        bundled = library;
+    }
+
+    static boolean allowedPeer(java.net.InetAddress address, boolean local) {
         try {
-            var address = player.getSocketAddress().getAddress();
-            return address != null && (address.isLoopbackAddress() ||
-                java.net.NetworkInterface.getByInetAddress(address) != null);
+            if (!(address instanceof java.net.Inet4Address)) return false;
+            if (address.isLoopbackAddress()) return true;
+            return address.isSiteLocalAddress() &&
+                (!local || java.net.NetworkInterface.getByInetAddress(address) != null);
         } catch (java.net.SocketException failed) {
             return false;
         }
@@ -88,6 +104,7 @@ public final class Identity implements EventRegistrar {
     private final NioEventLoopGroup loops = new NioEventLoopGroup(1, new DefaultThreadFactory("bedrock-loopback", true));
     private final DefaultChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
     private final HashMap<String, Pending> pending = new HashMap<>();
+    private final WhitelistLookup lookup = new WhitelistLookup(Path.of("plugins/bedrock_identity"));
     private BedrockForms forms;
     private volatile boolean accepting;
     private volatile boolean stopping;
@@ -110,7 +127,7 @@ public final class Identity implements EventRegistrar {
         Path plugins = Path.of("plugins").toAbsolutePath().normalize();
         String library = System.getProperty("os.name").startsWith("Windows")
             ? "bedrock_identity.dll" : "bedrock_identity.so";
-        Path nativeFile = plugins.resolve(library);
+        Path nativeFile = bundled == null ? plugins.resolve(library) : bundled;
         if (!Files.isRegularFile(nativeFile, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing identity provider");
 
         System.load(nativeFile.toString());
@@ -263,6 +280,7 @@ public final class Identity implements EventRegistrar {
             server.stopping = true;
             current = null;
         }
+        server.lookup.close();
         if (server.forms != null) server.forms.close();
         try {
             try {
@@ -324,9 +342,9 @@ public final class Identity implements EventRegistrar {
         if (accepting && !stopping && ready() && BedrockInbox.ready() && event.remoteServer().authType() == AuthType.FLOODGATE &&
             event.connection() instanceof GeyserSession player && !player.isClosed() && player.getAuthData() != null) {
             trace("Translator reported authenticated login");
-            if (LOCAL_TEST && !sameComputer(player)) {
+            if (player.getSocketAddress() == null || !allowedPeer(player.getSocketAddress().getAddress(), localOnly)) {
                 trace("Declined nonlocal client");
-                event.setCancelled(true, "Local test only");
+                event.setCancelled(true, localOnly ? "This computer only" : "Private LAN only");
                 return;
             }
             String account = player.xuid();
@@ -517,6 +535,11 @@ public final class Identity implements EventRegistrar {
                         return;
                     }
                     trace("Registered one-use login on local Java socket");
+                    try {
+                        lookup.verified(account.player().bedrockUsername(), account.xuid(), account.name());
+                    } catch (RuntimeException unavailable) {
+                        // The operator's optional profile lookup cannot decide admission.
+                    }
                     if (forms != null) {
                         try {
                             forms.prepare(id.toString(), account.player(), account.client(), backend, account.xuid());

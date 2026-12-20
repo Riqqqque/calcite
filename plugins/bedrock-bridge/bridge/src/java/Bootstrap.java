@@ -96,10 +96,10 @@ public final class Bootstrap implements GeyserBootstrap {
             hint = "[Bedrock] Set CALCITE_BEDROCK_PORT to one to five digits from 1 through 65535.";
             int port = listenerPort();
             if (port == javaPort) {
-                hint = "[Bedrock] Choose a CALCITE_BEDROCK_PORT different from the Java game port.";
+                hint = "[Bedrock] Choose a port in plugins/bedrock/config.toml different from the Java port.";
                 throw new IllegalArgumentException("Use separate game ports");
             }
-            hint = "[Bedrock] Set CALCITE_BEDROCK_BIND to an active private IPv4 address on this host.";
+            hint = "[Bedrock] Set bind in plugins/bedrock/config.toml to one active private IPv4 address on this host.";
             String address = bindAddress();
             checkStartup();
 
@@ -217,7 +217,7 @@ public final class Bootstrap implements GeyserBootstrap {
         checkStartup();
         starting = true;
 
-        startupHint = "[Bedrock] Check CALCITE_BEDROCK_BIND and make sure CALCITE_BEDROCK_PORT is available.";
+        startupHint = "[Bedrock] Check bind and port in plugins/bedrock/config.toml. Make sure the port is available.";
         launcher = Thread.currentThread();
         try {
             GeyserImpl.start();
@@ -308,8 +308,8 @@ public final class Bootstrap implements GeyserBootstrap {
         network.node("haproxy-protocol-whitelisted-ips").raw(List.of());
         network.node("signaling-trusted-proxies").raw(List.of());
         network.node("webrtc-proxy-protocol-relays").raw(List.of());
-        root.node("motd", "primary-motd").raw("Calcite");
-        root.node("motd", "secondary-motd").raw("Bedrock");
+        root.node("motd", "primary-motd").raw(primary);
+        root.node("motd", "secondary-motd").raw(secondary);
         root.node("motd", "passthrough-motd").raw(false);
         root.node("motd", "passthrough-player-counts").raw(false);
         root.node("saved-user-logins").raw(List.of());
@@ -345,9 +345,47 @@ public final class Bootstrap implements GeyserBootstrap {
         }
     }
 
+    private static String configuredBind = LOOPBACK;
+    private static int configuredPort = 19132;
+    private static String primary = "Calcite";
+    private static String secondary = "Bedrock Bridge";
+
+    // Native code supplies the single startup snapshot after Calcite merges
+    // defaults. Configuration data is never interpreted as JVM options.
+    public static synchronized void configure(byte[] encoded) {
+        if (attempted) throw new IllegalStateException("Already started");
+        String[] fields = new String(encoded, java.nio.charset.StandardCharsets.UTF_8).split("\n", -1);
+        if (fields.length != 5 || !(fields[2].equals("local") || fields[2].equals("lan"))) {
+            throw new IllegalArgumentException("Invalid bridge settings");
+        }
+        configuredBind = fields[0];
+        configuredPort = checkedPort(Integer.parseInt(fields[1]));
+        // Existing test environments may always narrow access to this device.
+        Identity.restrictToDevice(fields[2].equals("local"));
+        primary = fields[3];
+        secondary = fields[4];
+    }
+
+    private static String privateAddress() throws Exception {
+        String found = null;
+        for (NetworkInterface device : NetworkInterface.networkInterfaces().toList()) {
+            if (!device.isUp() || device.isLoopback() || device.isVirtual() || device.isPointToPoint()) continue;
+            for (InetAddress ip : device.inetAddresses().toList()) {
+                if (!(ip instanceof Inet4Address) || !ip.isSiteLocalAddress()) continue;
+                String address = ip.getHostAddress();
+                if (found != null && !found.equals(address)) {
+                    throw new IllegalArgumentException("More than one private address");
+                }
+                found = address;
+            }
+        }
+        if (found == null) throw new IllegalArgumentException("No active private IPv4 address");
+        return found;
+    }
+
     private static int listenerPort() {
         String raw = System.getenv("CALCITE_BEDROCK_PORT");
-        if (raw == null) return 19132;
+        if (raw == null) return configuredPort;
         if (!raw.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid Bedrock listener port");
         return checkedPort(Integer.parseInt(raw));
     }
@@ -359,7 +397,9 @@ public final class Bootstrap implements GeyserBootstrap {
 
     private static String bindAddress() throws Exception {
         String raw = System.getProperty("calcite.bedrock.bind", System.getenv("CALCITE_BEDROCK_BIND"));
-        if (raw == null || raw.equals(LOOPBACK)) return LOOPBACK;
+        if (raw == null) raw = configuredBind;
+        if (raw.equals("auto")) return privateAddress();
+        if (raw.equals(LOOPBACK)) return LOOPBACK;
         if (!raw.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) {
             throw new IllegalArgumentException("Use a private local IPv4 interface");
         }

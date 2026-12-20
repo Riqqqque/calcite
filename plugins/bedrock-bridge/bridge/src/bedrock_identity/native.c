@@ -226,21 +226,29 @@ static unsigned caller_id(const UiCallers *list, const uint8_t *name, size_t n) 
     return 0;
 }
 
-static bool ui_callers(UiCallers *list, const char *p) {
-    if (!p || !*p) return false;
-    while (list->count < UI_MAX_CALLERS) {
+// An explicit override replaces the whole list, even if empty or invalid.
+// Use the decoded TOML byte length so an embedded NUL cannot grant a prefix.
+static bool ui_callers(UiCallers *list, const char *key, const uint8_t *p, size_t size) {
+    const char *override = getenv(key);
+    if (override) {
+        p = (const uint8_t *)override;
+        size = strlen(override);
+    }
+    if (!p || size >= UI_MAX_CALLERS * (UI_CALLER_SIZE + 1)) return false;
+    while (size && list->count < UI_MAX_CALLERS) {
         if (*p < 'a' || *p > 'z') return false;
         size_t n = 0;
-        while (p[n] && p[n] != ',') {
-            char c = p[n];
+        while (n < size && p[n] != ',') {
+            uint8_t c = p[n];
             if (n == UI_CALLER_SIZE || !((c >= 'a' && c <= 'z') ||
                 (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
             ++n;
         }
-        if (caller_id(list, (const uint8_t *)p, n)) return false;
+        if (caller_id(list, p, n)) return false;
         memcpy(list->id[list->count], p, n);
         list->id[list->count++][n] = 0;
-        if (!p[n]) return true;
+        if (n == size) return true;
+        size -= n + 1;
         p += n + 1;
     }
     return false;
@@ -259,10 +267,13 @@ static uint64_t export_live(const CalciteHostV1 *host, uint64_t ctx, const char 
     return rc == CALCITE_V1_STATUS_OK ? handle : 0;
 }
 
-static void load_ui(const CalciteHostV1 *host, uint64_t ctx) {
+static void load_ui(const CalciteHostV1 *host, uint64_t ctx,
+                    const uint8_t *forms_ids, size_t forms_len,
+                    const uint8_t *session_ids, size_t session_len) {
     UiCallers list = {0}, readers = {0};
-    bool forms = host->task_schedule && ui_callers(&list, getenv("CALCITE_BEDROCK_UI_PLUGINS"));
-    bool queries = ui_callers(&readers, getenv("CALCITE_BEDROCK_SESSION_PLUGINS"));
+    bool forms = host->task_schedule &&
+        ui_callers(&list, "CALCITE_BEDROCK_UI_PLUGINS", forms_ids, forms_len);
+    bool queries = ui_callers(&readers, "CALCITE_BEDROCK_SESSION_PLUGINS", session_ids, session_len);
     if (!forms && !queries) return;
     if (!host->event_subscribe || !host->service_export || !host->player_connection ||
         !host->player_online || !host->player_uuid || !host->invocation_output ||
@@ -1054,7 +1065,20 @@ CALCITE_V1_EXPORT uint32_t calcite_v1_bind(const CalciteHostV1 *host) {
     return ok ? CALCITE_V1_ABI_VERSION : 0;
 }
 
-int32_t bridge_on_load(uint64_t ctx) {
+int32_t bridge_read_config(uint64_t ctx, const uint8_t *defaults, size_t n, uint8_t *out, size_t cap) {
+    lock();
+    const CalciteHostV1 *host = !claim && !stopped ? api : NULL;
+    unlock();
+    if (!host) return CALCITE_V1_STATUS_WRONG_PHASE;
+    if (!host->config_write_default || !host->config_read) return CALCITE_V1_STATUS_UNSUPPORTED;
+    if (!defaults || !n || !out || !cap) return CALCITE_V1_STATUS_BAD_ARGUMENT;
+    int32_t rc = host->config_write_default(host->host, ctx, defaults, n);
+    if (rc != CALCITE_V1_STATUS_OK) return rc < 0 ? rc : CALCITE_V1_STATUS_BAD_ARGUMENT;
+    return host->config_read(host->host, ctx, out, cap);
+}
+
+int32_t bridge_on_load_configured(uint64_t ctx, const uint8_t *forms_ids, size_t forms_len,
+                                  const uint8_t *session_ids, size_t session_len) {
     lock();
     const CalciteHostV1 *host = !claim && !stopped ? api : NULL;
     unlock();
@@ -1069,8 +1093,12 @@ int32_t bridge_on_load(uint64_t ctx) {
     bool ok = !claim && !stopped;
     if (ok) claim = provider;
     unlock();
-    if (ok) load_ui(host, ctx);
+    if (ok) load_ui(host, ctx, forms_ids, forms_len, session_ids, session_len);
     return ok ? 0 : CALCITE_V1_STATUS_WRONG_PHASE;
+}
+
+int32_t bridge_on_load(uint64_t ctx) {
+    return bridge_on_load_configured(ctx, NULL, 0, NULL, 0);
 }
 
 int32_t bridge_on_unload(uint64_t ctx) {

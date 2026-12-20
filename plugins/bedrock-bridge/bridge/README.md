@@ -2,13 +2,15 @@
 
 This experimental plugin pair runs Geyser inside Calcite. The `bedrock` plugin owns the translator and listener. The `bedrock_identity` plugin binds each verified Xbox login to its own local Java connection. The two plugins share one embedded JVM. There is no separate proxy or Velocity service. The Java listener keeps normal online authentication.
 
-Build the host from [this branch](../../../) with the same Calx compiler as the plugins. The server needs the trusted `local:identity` target, `server_started.game_port`, the local chat relay and live service exports. The provider is disabled by default. Both plugins are native code and run with the server’s permissions.
+Use Calcite [`8d8a1bb5`](https://github.com/ellipog/calcite/commit/8d8a1bb50fc54ac36b9d13b7d3beebdd34a9d755) or a compatible newer build. See [installation](../README.md#install-the-two-store-files) for the packaged plugins. The server needs the trusted `local:identity` target, `server_started.game_port`, the local chat relay and live service exports. The provider is disabled by default. Both plugins are native code and run with the server’s permissions.
 
 Linux needs `memfd_create`, file sealing and readable `/proc/self/cmdline` and `/proc/self/fd`. The identity plugin opens a sealed memory file for its temporary login material. If the OS blocks these features, startup fails. Windows uses a private file with automatic deletion on close.
 
 On Linux the embedded JVM keeps its counters in memory. This prevents HotSpot’s shared counter setup from briefly changing the working directory while Calcite saves the world. Tools such as jstat cannot use the shared counter file for this JVM.
 
 ## Install a verified package
+
+For two packed `.calcite` files use the [Store install steps](../README.md#install-the-two-store-files). The rest of this section describes the loose source build.
 
 Follow the [build steps](#build-from-source) first. Keep your server, compiler scratch space and verified package in three different directories. Use a disposable test world.
 
@@ -50,7 +52,7 @@ enforce-whitelist=true
 log-ips=false
 ```
 
-6. For same-computer testing set `CALCITE_BEDROCK_LOCAL_TEST=1` before starting. This restricts Bedrock admission to this device. See [first start](../README.md#first-start) for initial enrollment on a fresh test server. The listener still binds to the chosen address. For a private LAN, leave `CALCITE_BEDROCK_LOCAL_TEST` unset, set `white-list=true` in `server.properties` and provision a verified `whitelist.json` before starting. See [LAN setup](../README.md#private-lan). Keep existing allowlists. Clear `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `CLASSPATH` and `GEYSER_ADDITIONAL_HEADERS` from the child process. Set the following variables for that process only. Use the local JDK and network interface specific to the test host. These steps leave router, firewall and global environment settings untouched.
+6. For same-computer testing set `CALCITE_BEDROCK_LOCAL_TEST=1` before starting. This restricts Bedrock admission to this device. See [first start](../README.md#first-start) for initial enrollment on a fresh test server. The listener still binds to the chosen address. For a private LAN, set `access = "lan"` in `plugins/bedrock/config.toml`, leave `CALCITE_BEDROCK_LOCAL_TEST` unset, set `white-list=true` in `server.properties` and follow the [verified profile lookup](../README.md#whitelist-a-bedrock-player) for new players. See [LAN setup](../README.md#private-lan). Keep existing allowlists. Clear `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `CLASSPATH` and `GEYSER_ADDITIONAL_HEADERS` from the child process. Set the following variables for that process only. Use the local JDK and network interface specific to the test host. These steps leave router, firewall and global environment settings untouched.
 
 | Variable | Value |
 | --- | --- |
@@ -72,7 +74,7 @@ log-ips=false
 
 The server must be online for authentication and may fetch game assets on first startup. Leave the Geyser extensions directory empty. Keep the generated NetherNet identity private and preserve it across restarts. Do not share runtime directories, traces, saved identities or keys.
 
-A first-time guest on a whitelisted server needs an entry for the Xbox account signed in to the Bedrock client. Verify the exact account in the same-computer trial with that player’s own account first. An uncached guest alias cannot be resolved by Mojang. Use an administrator-reviewed UUID and the mapped name while the server is stopped. Keep the whitelist enabled. Never guess the account from a display name.
+A first-time guest on a whitelisted server needs an entry for the Xbox account signed in to the Bedrock client. Use the [verified profile lookup](../README.md#whitelist-a-bedrock-player) with the player's exact Xbox gamertag. This works on a private LAN and on the same computer. An uncached guest alias cannot be resolved by Mojang. Use an administrator-reviewed UUID and the mapped name while the server is stopped. Keep the whitelist enabled. Never guess the account from a display name.
 
 Both manifests set `reloadable = false`. Use a full process restart for updates. A JVM cannot be reinitialized safely through plugin reload. To disable the route, clear `local-identity-provider` and restart the process. To roll back, stop the test process, restore the previous plugin files, server and configuration from backup, and check a normal Java login. Preserve the test world's save and player data separately.
 
@@ -107,7 +109,7 @@ The build runs offline with Python 3.11+, the matching native Calx compiler, its
 
 Use the compiler and matching LLVM 23.1.5 toolchain from the [pinned Calx release](https://github.com/ellipog/calx/releases/tag/v0.1.0-nightly.202612191518). Select the x64 archives for your platform. The Windows toolchain name includes `llvm-mingw-20261104`.
 
-The [standalone build](https://github.com/GeyserMC/Geyser/actions/runs/50278213071/artifacts/17217743620) came from [Geyser PR 7018](https://github.com/GeyserMC/Geyser/pull/7018) at commit `2dc8dec2dc6b8d638cd046d6377df5ecbb0715c4`. Its **ZIP** SHA-256 is `f604cd2cc62874ca0563925d44cf68b649d112932c8482c78a992309936d5320`. Extract the standalone JAR before running the check. GitHub Actions artifacts expire. If the download is unavailable, obtain a trusted copy of the exact JAR matching the digest below.
+The [standalone build](https://download.geysermc.org/v2/projects/geyserpreview/versions/pr.7018/builds/398/downloads/standalone) is Geyser preview 398 from [Geyser PR 7018](https://github.com/GeyserMC/Geyser/pull/7018) at commit `2dc8dec2dc6b8d638cd046d6377df5ecbb0715c4`. Check the [digest and revision](store/SOURCES.md) before use. If the download expires, obtain a trusted copy of that exact JAR.
 
 Use canonical absolute paths without links or junctions. WORK and OUTPUT must have existing parents and be outside this source tree. Use fresh paths on each retry. Build on each target platform with its own compiler and JDK. Run the commands with one build at a time under the host's resource limits. The examples assume shell variables named as in the table.
 
@@ -132,11 +134,11 @@ nice -n 10 python3 -B package.py build "$@" --work "$WORK" --output "$OUTPUT"
 python3 -B package.py verify --output "$OUTPUT"
 ```
 
-The input check pins the SDK header, manifests and original 64,193,535-byte preview JAR. The JAR SHA-256 is `97d438f5b44c1329bc2255ca61026699aaa4b257d8929173d58f28ed6ac792f6`. Geyser is copied unmodified, including the embedded licenses and notices.
+The input check pins the SDK header, manifests and original 64,193,493-byte preview JAR. The JAR SHA-256 is `98f598a626cdcee4546077f2fb760676fa109750ec58e87c77c10212e70347c0`. Geyser is copied unmodified, including the embedded licenses and notices.
 
 The native callbacks must run in Calcite's bound Calx invocation context. The builder invokes `calx check`, then `calx build --plugin --plugin-interrupt --release --allow-unsafe` for each wrapper. A plain C DLL or shared object cannot supply the Calx binding. Verification inspects the native exports without loading the libraries. It requires the Calx entry points, the five Calcite ABI functions, and the identity plugin's eight common JNI functions. Linux requires three additional JNI functions for sealed memory files. The Windows build must omit those three exports. The translator library and `bridge.jar` must both support cancellation during startup. Replace them together while stopped.
 
-The Java build compiles Identity, BedrockInbox and BedrockForms into identity.jar, then Bootstrap and FloodgateSkinUploader into bridge.jar. Verification restricts these JARs to the expected Java 21 classes and their nested types.
+The Java build compiles Identity, BedrockInbox, BedrockForms and WhitelistLookup into identity.jar, then Bootstrap and FloodgateSkinUploader into bridge.jar. Verification restricts these JARs to the expected Java 21 classes and their nested types.
 
 ```text
 plugins/

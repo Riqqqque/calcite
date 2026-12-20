@@ -12,7 +12,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT.parent / "src" / "java"
-GEYSER = "97d438f5b44c1329bc2255ca61026699aaa4b257d8929173d58f28ed6ac792f6"
+GEYSER = "98f598a626cdcee4546077f2fb760676fa109750ec58e87c77c10212e70347c0"
 VM = [
     "-Xms16m", "-Xmx128m", "-Xss512k", "-XX:MaxMetaspaceSize=80m",
     "-XX:MaxDirectMemorySize=16m", "-XX:ReservedCodeCacheSize=18m",
@@ -83,7 +83,7 @@ def main():
                 "-implicit:none", "-encoding", "UTF-8", "-d", output, "-cp", cp, *sources)
 
         adapter = work / "adapter"
-        sources = [SOURCE / file for file in ("Identity.java", "BedrockInbox.java", "BedrockForms.java")]
+        sources = [SOURCE / file for file in ("Identity.java", "BedrockInbox.java", "BedrockForms.java", "WhitelistLookup.java")]
         compile_java(adapter, geyser, sources)
         if args.identity:
             packaged = args.identity.resolve(strict=True)
@@ -101,6 +101,7 @@ def main():
         real = classpath(adapter, geyser, tests)
         suite("BedrockInboxTest", real)
         suite("RelayTest", real)
+        suite("WhitelistTest", real)
         isolated = classpath(fixtures, adapter, geyser, tests)
         suite("DeliveryTest", isolated, adapter)
         suite("LoginTest", isolated)

@@ -2,7 +2,10 @@
 // The adapter owns verified sessions. Only a committed UI task can show a form.
 import std.bytes
 import std.nbt.{Tag, decode_any, encode_any}
+import std.toml.{Toml, parse as parse_toml}
 
+extern "C" fn bridge_read_config(ctx: u64, defaults: *const u8, n: usize, out: *u8, cap: usize) -> i32
+extern "C" fn bridge_on_load_configured(ctx: u64, forms: *const u8, forms_len: usize, sessions: *const u8, sessions_len: usize) -> i32
 extern "C" fn bridge_on_load(ctx: u64) -> i32
 extern "C" fn bridge_on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32
 extern "C" fn bridge_on_unload(ctx: u64) -> i32
@@ -34,6 +37,40 @@ const NOT_FOUND: i32 = -9
 const DENIED: i32 = -10
 const MAX_ARGS: usize = 2048
 const MAX_FRAME: usize = 2117
+const MAX_CONFIG: usize = 16384
+const DEFAULT_CONFIG: str = #"
+# Optional Bedrock services. Restart the server after editing this file.
+# Use one comma-separated string of exact plugin IDs for each list.
+# Up to 32 distinct IDs per list. No whitespace or wildcards.
+# An empty or invalid list disables that service.
+
+# Form callers. CALCITE_BEDROCK_UI_PLUGINS overrides this list.
+ui_plugins = ""
+
+# Verified session queries. CALCITE_BEDROCK_SESSION_PLUGINS overrides this list.
+session_plugins = ""
+"#
+
+fn caller_list(table: LinkedMap<String, Toml>, key: str) -> String {
+    let value = table.find(String(key)) else return String()
+    let Toml.Str(ids) = value else return String()
+    return ids.copy()
+}
+
+fn service_config(ctx: u64) -> (String, String)? {
+    let defaults = String(DEFAULT_CONFIG)
+    var data = List<u8>()
+    data.reserve(MAX_CONFIG)
+    let got = unsafe { bridge_read_config(ctx, defaults.as_ptr(), defaults.len(), data.as_mut_ptr(), MAX_CONFIG) }
+    if got <= 0 or usize.wrap(got) > MAX_CONFIG { return none }
+    unsafe { data.set_len(usize.wrap(got)) }
+    let text = String.from_utf8(data) else return none
+    // A config without any assignments cannot grant access to either service.
+    if not text.contains("=") { return none }
+    let ok(doc) = parse_toml(text) else return none
+    let Toml.Table(table) = doc else return none
+    return some((caller_list(table, "ui_plugins"), caller_list(table, "session_plugins")))
+}
 
 struct Request {
     op: u32
@@ -232,6 +269,10 @@ fn session_event(ctx: u64, target: u64, n: usize) {
 
 @export_c("calcite_v1_on_load", on_panic: -19)
 fn on_load(ctx: u64) -> i32 {
+    if let (forms, sessions) = service_config(ctx) {
+        return unsafe { bridge_on_load_configured(ctx, forms.as_ptr(), forms.len(), sessions.as_ptr(), sessions.len()) }
+    }
+    // A bad config disables file-based grants. Authentication and explicit overrides still work.
     return unsafe { bridge_on_load(ctx) }
 }
 

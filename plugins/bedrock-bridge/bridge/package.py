@@ -15,14 +15,15 @@ from exports import require, validate
 
 SOURCE = Path(__file__).resolve().parent / "src"
 CALX = "0.1.0-nightly.202612191518"
-GEYSER = "97d438f5b44c1329bc2255ca61026699aaa4b257d8929173d58f28ed6ac792f6"
+GEYSER = "98f598a626cdcee4546077f2fb760676fa109750ec58e87c77c10212e70347c0"
 SDK = "30db511e70d3e812ce6702eba01baa098ff41595e40a2895a365242ccd8fe751"
 MANIFESTS = {
-    "bedrock_identity": "65cf2968347f6990f5db8c9b7cdc859d50fba3aef086dc82f0949080a24f8445",
-    "bedrock": "5ecd81afc4afa0ad3d09e5e1dc343d4905c8da61737cbf31eda2342b991ac86a",
+    "bedrock_identity": "13f2c56a682a7d75f5b65229858808efefe0b613875345f4faa5d01762f87f3d",
+    "bedrock": "d3fc09af1f39047f1b8a8ddfd1c9146aee4863883d14b916cad38fe1faa9a024",
 }
 JARS = {
-    "bedrock_identity/identity.jar": ("org/calcite/bedrock/Identity", "org/calcite/bedrock/BedrockInbox", "org/calcite/bedrock/BedrockForms"),
+    "bedrock_identity/identity.jar": ("org/calcite/bedrock/Identity", "org/calcite/bedrock/BedrockInbox", "org/calcite/bedrock/BedrockForms",
+                                      "org/calcite/bedrock/WhitelistLookup"),
     "bedrock/bridge.jar": ("org/calcite/bedrock/Bootstrap", "org/geysermc/geyser/skin/FloodgateSkinUploader"),
 }
 PREVIEW = "bedrock/geyser.jar"
@@ -56,7 +57,7 @@ def pin_text(path, expected, limit=256 * 1024):
 
 
 def pin_preview(path):
-    require(plain(path) == 64_193_535 and digest(path) == GEYSER, "Use the pinned preview JAR")
+    require(plain(path) == 64_193_493 and digest(path) == GEYSER, "Use the pinned preview JAR")
 
 
 def fresh(path):

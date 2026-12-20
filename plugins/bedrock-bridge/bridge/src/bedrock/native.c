@@ -32,6 +32,9 @@
 # define SEP ":"
 #endif
 
+#if __has_include(<bedrock_bundle.h>)
+# include <bedrock_bundle.h>
+#endif
 #define BRIDGE_JAR "plugins/bedrock/bridge.jar"
 #define GEYSER_JAR "plugins/bedrock/geyser.jar"
 #define IDENTITY_JAR "plugins/bedrock_identity/identity.jar"
@@ -40,6 +43,83 @@
 
 static const CalciteHostV1 *api;
 static bool launched, stopping, finished;
+static bool threw(JNIEnv *env);
+
+/* Read one immutable snapshot in the load callback. The background JVM
+ * thread must never retain a host context or call the Calcite API. */
+static char configured_home[4096];
+static char heap_option[32] = "-Xmx384m";
+static uint8_t listener_settings[512];
+static size_t listener_size;
+#ifdef BEDROCK_BUNDLE
+static bool download_geyser;
+#endif
+
+static const char defaults[] =
+    "# Bedrock Bridge. Stop Calcite before editing, then start it again.\n"
+    "# local accepts this computer only. lan accepts signed-in players on your private LAN.\n"
+    "# Use a whitelist on shared networks. Keep Java online mode and secure profiles enabled.\n"
+    "access = \"local\"\n"
+    "# auto chooses a single active private IPv4 address. With multiple interfaces, specify one.\n"
+    "bind = \"auto\"\n"
+    "# The port Bedrock players enter. Pick a different port from the Java listener.\n"
+    "port = 19132\n\n"
+    "# Shown in the Bedrock server list. Each line can use up to 128 UTF-8 bytes.\n"
+    "title = \"Calcite\"\n"
+    "subtitle = \"Bedrock Bridge\"\n\n"
+    "# Leave empty to use JAVA_HOME. Otherwise enter the absolute path to 64-bit JDK 21.\n"
+    "# Use single quotes around Windows paths, or use forward slashes.\n"
+    "java_home = \"\"\n"
+    "# Java heap ceiling in MiB, 192 through 2048. Native and network buffers are separate.\n"
+    "heap_mib = 384\n\n"
+    "# Store packages can fetch the pinned preview from download.geysermc.org on first use.\n"
+    "# To install offline, put that exact JAR in plugins/bedrock/geyser.jar and set this false.\n"
+    "download_geyser = true\n";
+
+int32_t bridge_read_config(uint64_t ctx, uint8_t *out, size_t cap) {
+    if (!api || api->fn_count <= 89 ||
+        api->struct_size < offsetof(CalciteHostV1, config_write_default) + sizeof(api->config_write_default) ||
+        !api->config_write_default || !api->config_read) return CALCITE_V1_STATUS_BAD_LAYOUT;
+    int32_t rc = api->config_write_default(api->host, ctx, (const uint8_t *)defaults, sizeof(defaults) - 1);
+    if (rc != CALCITE_V1_STATUS_OK) return rc < 0 ? rc : CALCITE_V1_STATUS_BAD_ARGUMENT;
+    return api->config_read(api->host, ctx, out, cap);
+}
+
+int32_t bridge_settings(const uint8_t *home, size_t h, const uint8_t *options, size_t n, int32_t heap, int32_t fetch) {
+    if (fetch != 0 && fetch != 1) return -1;
+    if (h >= sizeof(configured_home) || !options || !n || n > sizeof(listener_settings) ||
+        (h && (!home || memchr(home, 0, h))) || heap < 192 || heap > 2048) return -1;
+    if (h) memcpy(configured_home, home, h);
+    configured_home[h] = '\0';
+    snprintf(heap_option, sizeof(heap_option), "-Xmx%dm", (int)heap);
+    memcpy(listener_settings, options, n);
+    listener_size = n;
+#ifdef BEDROCK_BUNDLE
+    download_geyser = fetch != 0;
+#endif
+    return 0;
+}
+
+int32_t bridge_bad_config(uint64_t ctx, const uint8_t *error, size_t n) {
+    if (api && api->log) api->log(api->host, ctx, CALCITE_V1_LOG_LEVEL_ERROR, error, n);
+    return CALCITE_V1_STATUS_BAD_ARGUMENT;
+}
+
+static bool apply_settings(JNIEnv *env, jclass bootstrap) {
+    jmethodID configure = (*env)->GetStaticMethodID(env, bootstrap, "configure", "([B)V");
+    if (threw(env) || !configure || !listener_size) return false;
+    jbyteArray data = (*env)->NewByteArray(env, (jsize)listener_size);
+    if (threw(env) || !data) return false;
+    (*env)->SetByteArrayRegion(env, data, 0, (jsize)listener_size, (const jbyte *)listener_settings);
+    if (!threw(env)) {
+        (*env)->CallStaticVoidMethod(env, bootstrap, configure, data);
+        (*env)->DeleteLocalRef(env, data);
+        return !threw(env);
+    }
+    (*env)->DeleteLocalRef(env, data);
+    return false;
+}
+
 
 /* Never retain a Calcite context across a callback. The library stays loaded
  * for the life of the process. Only the launcher touches the Java VM. */
@@ -79,16 +159,27 @@ static bool normal_launch(void) {
     LocalFree(args);
     return live;
 }
+#ifndef BEDROCK_BUNDLE
 static bool regular_file(const char *name) {
     DWORD attrs = GetFileAttributesA(name);
     return attrs != INVALID_FILE_ATTRIBUTES &&
         !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
+#endif
 
 typedef HMODULE Library;
 static Library open_vm(void) {
     wchar_t path[32768];
     DWORD n = GetEnvironmentVariableW(L"CALCITE_BEDROCK_JAVA_HOME", path, 32768);
+    if (!n && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        if (configured_home[0]) {
+            int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, configured_home, -1, path, 32768);
+            if (len < 2) return NULL;
+            n = (DWORD)len - 1;
+        } else {
+            n = GetEnvironmentVariableW(L"JAVA_HOME", path, 32768);
+        }
+    }
     if (n < 3 || n >= 32768 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/'))
         return NULL;
     /* Some JDKs keep their C++ runtime one level above jvm.dll. Resolve it
@@ -150,14 +241,17 @@ static bool normal_launch(void) {
     fclose(f);
     return live;
 }
+#ifndef BEDROCK_BUNDLE
 static bool regular_file(const char *name) {
     struct stat st;
     return !lstat(name, &st) && S_ISREG(st.st_mode) && st.st_size != 0;
 }
+#endif
 typedef void *Library;
 static Library open_vm(void) {
     char path[4096];
     const char *home = getenv(HOME_ENV);
+    if (!home) home = configured_home[0] ? configured_home : getenv("JAVA_HOME");
     if (!home || *home != '/') return NULL;
     int n = snprintf(path, sizeof(path), "%s/lib/server/libjvm.so", home);
     if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
@@ -201,18 +295,34 @@ static bool bind_stop_check(JNIEnv *env, jclass bootstrap) {
 typedef jint (JNICALL *CreateVM)(JavaVM **, void **, void *);
 typedef jint (JNICALL *ExistingVMs)(JavaVM **, jsize, jsize *);
 
+static jclass entry_point(JNIEnv *env) {
+#ifdef BEDROCK_BUNDLE
+    jclass loader = (*env)->DefineClass(env, "org/calcite/bedrock/Bundle", NULL,
+                                        (const jbyte *)bundle_class, (jsize)sizeof(bundle_class));
+    if (threw(env) || !loader || !bind_stop_check(env, loader)) return NULL;
+    jmethodID load = (*env)->GetStaticMethodID(env, loader, "load", "(Z)Ljava/lang/Class;");
+    if (threw(env) || !load) return NULL;
+    return (jclass)(*env)->CallStaticObjectMethod(env, loader, load,
+                                                 download_geyser ? JNI_TRUE : JNI_FALSE);
+#else
+    return (*env)->FindClass(env, "org/calcite/bedrock/Bootstrap");
+#endif
+}
+
 static void launch(uint16_t java_port) {
+#ifndef BEDROCK_BUNDLE
     if (!regular_file(BRIDGE_JAR) || !regular_file(GEYSER_JAR) || !regular_file(IDENTITY_JAR)) {
         note("Missing one of bridge.jar, geyser.jar or the identity plugin's identity.jar.");
         return;
     }
+#endif
     if (getenv("JAVA_TOOL_OPTIONS") || getenv("_JAVA_OPTIONS")) {
         note("Refusing implicit JVM options. Remove JAVA_TOOL_OPTIONS and _JAVA_OPTIONS from this server's environment.");
         return;
     }
     Library lib = open_vm();
     if (!lib) {
-        note("Cannot load the JVM. Set CALCITE_BEDROCK_JAVA_HOME to the absolute path of a compatible JDK.");
+        note("Set java_home in plugins/bedrock/config.toml or JAVA_HOME to the root of 64-bit JDK 21.");
         return;
     }
     CreateVM create = (CreateVM)SYMBOL(lib, "JNI_CreateJavaVM");
@@ -227,7 +337,12 @@ static void launch(uint16_t java_port) {
         return;
     }
     JavaVMOption options[] = {
+#ifdef BEDROCK_BUNDLE
+        /* No loose server files on the application loader's search path. */
+        {"-Djava.class.path=plugins/bedrock/.no-class-path", NULL},
+#else
         {"-Djava.class.path=" BRIDGE_JAR SEP GEYSER_JAR SEP IDENTITY_JAR, NULL},
+#endif
         {"-Djava.awt.headless=true", NULL},
         {"-Dio.netty.eventLoopThreads=2", NULL},
         {"-XX:ActiveProcessorCount=2", NULL},
@@ -240,7 +355,7 @@ static void launch(uint16_t java_port) {
         {"-XX:ReservedCodeCacheSize=64m", NULL},
         {"-XX:MaxMetaspaceSize=192m", NULL},
         {"-Xms32m", NULL},
-        {"-Xmx384m", NULL},
+        {heap_option, NULL},
         {"-Xrs", NULL}
     };
     JavaVMInitArgs args = {JNI_VERSION_1_8, (jint)(sizeof(options) / sizeof(options[0])),
@@ -254,9 +369,9 @@ static void launch(uint16_t java_port) {
         return;
     }
     if (should_stop()) goto detach;
-    jclass bootstrap = (*env)->FindClass(env, "org/calcite/bedrock/Bootstrap");
+    jclass bootstrap = entry_point(env);
     if (threw(env) || !bootstrap) {
-        note("Bridge entry class is unavailable. Check bridge.jar and its dependencies.");
+        note("Bridge startup failed. Check both plugin versions, Geyser and the runtime cache.");
     } else {
         jmethodID start = (*env)->GetStaticMethodID(env, bootstrap, "start", "(I)V");
         if (threw(env) || !start) {
@@ -265,7 +380,7 @@ static void launch(uint16_t java_port) {
             jmethodID stop = (*env)->GetStaticMethodID(env, bootstrap, "stop", "()V");
             if (threw(env) || !stop) {
                 note("Bootstrap.stop() is missing.");
-            } else if (!bind_stop_check(env, bootstrap)) {
+            } else if (!bind_stop_check(env, bootstrap) || !apply_settings(env, bootstrap)) {
                 note("The Bedrock bridge and native plugin must be updated together.");
             } else if (!should_stop()) {
                 (*env)->CallStaticVoidMethod(env, bootstrap, start, (jint)java_port);
@@ -369,7 +484,7 @@ int32_t bridge_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t in
         if (!normal_launch()) return 0;
         uint16_t port = started_game_port(ctx, input_len);
         if (!port) {
-            static const char msg[] = "Bedrock disabled. Expected the bound Java game port from a configured local bridge.";
+            static const char msg[] = "Bedrock Bridge needs a server with local identity support, trusted-plugins=bedrock,bedrock_identity and local-identity-provider=bedrock_identity. See the setup guide.";
             api->log(api->host, ctx, CALCITE_V1_LOG_LEVEL_ERROR, (const uint8_t *)msg, sizeof(msg) - 1);
             return 0;
         }

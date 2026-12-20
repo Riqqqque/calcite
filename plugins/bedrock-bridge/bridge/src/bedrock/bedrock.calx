@@ -1,11 +1,77 @@
 // Keep host calls inside a bound Calx plugin invocation. The C implementation
 // owns the host table, JNI functions and validation for each plugin.
+// Keys missing in an older file are added by Calcite without replacing the
+// operator's comments. The JVM and listener only read this on a full start.
+import std.toml
+import std.toml.{Toml}
+
+extern "C" fn bridge_read_config(ctx: u64, out: *u8, n: usize) -> i32
+extern "C" fn bridge_settings(home: *const u8, h: usize, settings: *const u8, n: usize, heap: i32, fetch: i32) -> i32
+extern "C" fn bridge_bad_config(ctx: u64, error: *const u8, n: usize) -> i32
+
+fn text_field(doc: Toml, key: str, limit: usize) -> String ! String {
+    let field = doc.get(String(key)) else fail "Missing {key}."
+    let value = field.as_str() else fail "{key} must be text."
+    let raw = value.to_bytes()
+    if raw.len() > limit { fail "{key} is too long." }
+    for b in raw {
+        if b < 32 or b == 127 { fail "{key} must be one line without control characters." }
+    }
+    return value
+}
+
+fn number(doc: Toml, key: str, low: i32, high: i32) -> i32 ! String {
+    let field = doc.get(String(key)) else fail "Missing {key}."
+    let Toml.Int(n) = field else fail "{key} must be an integer."
+    if n < i64(low) or n > i64(high) { fail "{key} must be between {low} and {high}." }
+    return i32.wrap(n)
+}
+
+fn settings(ctx: u64) ! String {
+    var raw = List<u8>()
+    raw.reserve(16384)
+    let n = unsafe { bridge_read_config(ctx, raw.as_mut_ptr(), 16384) }
+    if n <= 0 or n > 16384 { fail "Cannot read settings. Use a valid TOML file under 16 KiB." }
+    unsafe { raw.set_len(usize.wrap(n)) }
+    let text = String.from_utf8(raw) else fail "Save the config as UTF-8."
+    if not text.contains("=") { fail "Check TOML syntax." }
+    let ok(doc) = toml.parse(text) else fail "Check TOML syntax."
+    let Toml.Table(entries) = doc.copy() else fail "Expected a TOML table."
+    for (key, _) in entries {
+        if key != "java_home" and key != "bind" and key != "port" and key != "access" and
+            key != "title" and key != "subtitle" and key != "heap_mib" and key != "download_geyser" {
+            fail "Unknown setting. Check the key names in the guide."
+        }
+    }
+    let java = try text_field(doc, "java_home", 4095)
+    let bind = try text_field(doc, "bind", 15)
+    let port = try number(doc, "port", 1, 65535)
+    let mode = try text_field(doc, "access", 8)
+    let heap = try number(doc, "heap_mib", 192, 2048)
+    let download = doc.get(String("download_geyser")) else fail "Missing download_geyser."
+    let Toml.Bool(fetch) = download else fail "download_geyser must be true or false."
+    let title = try text_field(doc, "title", 128)
+    let subtitle = try text_field(doc, "subtitle", 128)
+    if mode != "local" and mode != "lan" { fail "Set access to local or lan." }
+    if bind.is_empty() { fail "Set bind to auto or a local private IPv4 address." }
+    if title.trim().is_empty() { fail "Choose a nonempty title." }
+    let home = java.to_bytes()
+    let opts = "{bind}\n{port}\n{mode}\n{title}\n{subtitle}".to_bytes()
+    if unsafe { bridge_settings(home.as_ptr(), home.len(), opts.as_ptr(), opts.len(), heap, if fetch { 1 } else { 0 }) } != 0 {
+        fail "Check the Java path, memory limit and listener settings."
+    }
+}
+
 extern "C" fn bridge_on_load(ctx: u64) -> i32
 extern "C" fn bridge_on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32
 extern "C" fn bridge_on_unload(ctx: u64) -> i32
 
 @export_c("calcite_v1_on_load", on_panic: -19)
 fn on_load(ctx: u64) -> i32 {
+    if let err(e) = settings(ctx) {
+        let issue = "Bedrock Bridge config.toml - {e}".to_bytes()
+        return unsafe { bridge_bad_config(ctx, issue.as_ptr(), issue.len()) }
+    }
     return unsafe { bridge_on_load(ctx) }
 }
 
