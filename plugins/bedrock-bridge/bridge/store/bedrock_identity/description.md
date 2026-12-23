@@ -6,7 +6,7 @@ Players need a signed-in Bedrock account. Java Edition ownership is optional wit
 
 Use **Java 26.4.1** (protocol 779), a build with [#1255](https://github.com/ellipog/calcite/pull/1255), and a 64-bit HotSpot JDK 21 on Windows x64 or Linux x64. Set `JAVA_HOME` for the server. Stop Calcite and back up the world, settings and plugins. Replace older bundles and loose plugin copies. Leave the new files packed in `plugins/`. These native plugins run with the server's privileges.
 
-For Xbox sign-in, install **bedrock.calcite** and **bedrock_identity.calcite** together at version 0.3.0. Merge the following settings into `calcite.properties`, keeping the other plugin IDs you trust.
+For Xbox sign-in, install **bedrock.calcite** and **bedrock_identity.calcite** together at version 0.3.1. Merge the following settings into `calcite.properties`, keeping the other plugin IDs you trust.
 
 ```properties
 trusted-plugins=bedrock,bedrock_identity

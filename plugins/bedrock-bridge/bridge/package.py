@@ -18,8 +18,8 @@ CALX = "0.1.0-nightly.202612191518"
 GEYSER = "98f598a626cdcee4546077f2fb760676fa109750ec58e87c77c10212e70347c0"
 SDK = "30db511e70d3e812ce6702eba01baa098ff41595e40a2895a365242ccd8fe751"
 MANIFESTS = {
-    "bedrock_identity": "e1f50bf14371dc5ea5b905e7f291b0b201c6ee1a1e62ac906c6100b7887b8bda",
-    "bedrock": "128f0aac3bf3fae3cbf928b4221d7b6fc6e5b1a927acbc3088a45bc12cf6a81a",
+    "bedrock_identity": "6f1745cd96bbbf7002055bcd36923991c2967249e76e9027fbc64c0c15e0b1f2",
+    "bedrock": "f93d833709e8fd061c55d6cd7d37157209619adc9e8026008f37e2ccbb593617",
 }
 JARS = {
     "bedrock_identity/identity.jar": ("org/calcite/bedrock/Identity", "org/calcite/bedrock/BedrockForms",

@@ -109,7 +109,7 @@ def package_files(plugin, targets):
     listing = STORE / plugin
     manifest = text_file(sidecar) + "\n" + text_file(listing / "listing.toml")
     fields = tomllib.loads(manifest)
-    require(fields["id"] == plugin and fields["version"] == "0.3.0"
+    require(fields["id"] == plugin and fields["version"] == "0.3.1"
             and fields["directory"]["description_file"] == "assets/description.md"
             and len(manifest.encode()) <= 16384, "Unexpected directory manifest")
     files = {"plugin.toml": manifest.encode(), "assets/description.md": text_file(listing / "description.md").encode(),

@@ -135,7 +135,7 @@ final class Bundle {
             var request = (javax.net.ssl.HttpsURLConnection) java.net.URI.create(GEYSER_URL).toURL().openConnection();
             request.setUseCaches(false);
             request.setInstanceFollowRedirects(false);
-            request.setRequestProperty("User-Agent", "Calcite-Bedrock-Bridge/0.3.0");
+            request.setRequestProperty("User-Agent", "Calcite-Bedrock-Bridge/0.3.1");
             request.setConnectTimeout(2400);
             request.setReadTimeout(2400);
             Path temp = Files.createTempFile(folder, "geyser-", ".tmp");

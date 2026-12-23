@@ -5,7 +5,7 @@ tags = ["bedrock", "crossplay", "identity", "forms"]
 homepage = "https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge"
 source = "https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge/bridge"
 license = "MIT"
-notes = "Install with Bedrock Bridge 0.3.0 on Windows or Linux x64. Requires JDK 21 and a server with #1255. The optional plugin access lists start empty. Java account mode uses Bridge alone."
+notes = "Install with Bedrock Bridge 0.3.1 on Windows or Linux x64. Explains setup beside Refract, for Java players from 1.8 up. Nothing else changed since 0.3.0. Update both plugins together. Requires JDK 21 and a server with #1255. The optional plugin access lists start empty. Java account mode uses Bridge alone."
 description_file = "assets/description.md"
 
 [[directory.compatibility]]

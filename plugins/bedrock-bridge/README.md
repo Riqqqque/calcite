@@ -11,11 +11,11 @@ Bedrock Bridge runs [Geyser](https://geysermc.org/) inside Calcite. Your players
 
 Ordinary Java clients keep normal online authentication. Switching modes changes which profile the server loads. Inventories, permissions, statistics and whitelist entries can differ. There is no account linking or automatic transfer.
 
-**Preview 0.3.0** targets Java 26.4.1 (protocol 779) and Bedrock 26.71 (protocol 2259). Use a Calcite build containing [#1255](https://github.com/ellipog/calcite/pull/1255), merged at [`8d8a1bb5`](https://github.com/ellipog/calcite/commit/8d8a1bb50fc54ac36b9d13b7d3beebdd34a9d755). The game version alone doesn't identify the required server features. Use a 64-bit HotSpot JDK 21 on Linux or Windows x64. Linux requires file sealing and readable `/proc/self`.
+**Preview 0.3.1** targets Java 26.4.1 (protocol 779) and Bedrock 26.71 (protocol 2259). Use a Calcite build containing [#1255](https://github.com/ellipog/calcite/pull/1255), merged at [`8d8a1bb5`](https://github.com/ellipog/calcite/commit/8d8a1bb50fc54ac36b9d13b7d3beebdd34a9d755). The game version alone doesn't identify the required server features. Use a 64-bit HotSpot JDK 21 on Linux or Windows x64. Linux requires file sealing and readable `/proc/self`.
 
 ## Install the two Store files
 
-1. Stop Calcite. Back up the world, settings and plugins. Replace loose copies and older versions of these plugins. Put both 0.3.0 files in `plugins/` and leave them packed. For Java sign-in, follow [Bridge alone](#bridge-alone) below.
+1. Stop Calcite. Back up the world, settings and plugins. Replace loose copies and older versions of these plugins. Put both 0.3.1 files in `plugins/` and leave them packed. For Java sign-in, follow [Bridge alone](#bridge-alone) below.
 2. Set `JAVA_HOME` for the server process. Both plugins run as native code with the server's permissions. Merge these settings into `calcite.properties`, retaining other plugin IDs you trust.
 
 ```properties
