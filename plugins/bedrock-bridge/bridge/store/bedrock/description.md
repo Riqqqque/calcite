@@ -21,6 +21,16 @@ crash-keep-players=false
 
 Keep `online-mode=true` and `enforce-secure-profile=true` in `server.properties`. Keep your whitelist on for a private server. [Enroll a Bedrock player](https://github.com/Riqqqque/calcite/tree/rique/bedrock-bridge/plugins/bedrock-bridge#whitelist-a-bedrock-player) using their verified profile. The first request stays blocked until you approve it.
 
+### With Refract
+
+[Refract](https://calcitemc.com/store/plugins/refract) lets Java players from 1.8 up join the same server. It needs no other setting, but `require-trusted-plugins=true` blocks every native plugin that isn't on the list. Without `refract` there, Calcite starts without it and older Java clients can't join. Put `refract.calcite` in `plugins/` and use this line instead:
+
+```properties
+trusted-plugins=bedrock,bedrock_identity,refract
+```
+
+Bedrock players connect as 26.4.1, so Refract leaves them alone. Java players on 1.19.2 and older can read chat, but what they write reaches nobody unless `enforce-secure-profile=false` is set in `server.properties`. Those games can't sign chat the way 26.4 asks. With `false`, the server stops requiring signed chat from everyone. Accounts are still checked and Xbox sign-in still works. Bridge alone needs the setting on `true`, so there those players can't chat.
+
 ### Bridge alone
 
 Install only `bedrock.calcite`. Trust `bedrock`, leave `local-identity-provider=` empty and keep the other safeguards above. Enable `enable-status=true` and make Java reachable on the server's loopback interface. Create `plugins/bedrock/config.toml` with these settings before starting. Match `java_port` to `server-port`.
