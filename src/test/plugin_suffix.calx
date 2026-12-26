@@ -1,5 +1,5 @@
 /// `player_set_suffix`: what other players see in chat, in the tab list and over the head, with
-/// prefixes, layers and teams, from two plugins, over a rejoin, a reload and a disabled plugin.
+/// prefixes, layers and teams, from two plugins, through rejoins, world changes, deaths and plugin reloads or crashes.
 /// On native and wasm guests, replayed on 1 and 4 workers, and in a world in regions.
 module test.plugin_suffix
 
@@ -10,7 +10,7 @@ import java.uuid.{Uuid}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE}
 import plugin.loader.{Notice}
 import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSetEntityData, ServerboundClientTickEnd, ServerboundMovePlayerPos, UPDATE_DISPLAY_NAME}
+import protocol.play.{ClientboundSystemChat, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSetEntityData, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, UPDATE_DISPLAY_NAME}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.link.{Link}
@@ -306,6 +306,24 @@ fn scene(rig: mut Rig) {
     alexs.sees(mut rig, "-", "-", "a rejoin")
     _ = asks(mut rig, "ranks suffix Steve _back", "done.")
     alexs.sees(mut rig, "Steve back", " back", "set after a rejoin")
+
+    // The same session, even across worlds and a death.
+    rig.console("execute in minecraft:the_end run tp Steve 100.5 80 0.5")
+    rig.tick()
+    rig.accept_pending(again)
+    assert(rig.clients[again].at == (100.5, 80.0, 0.5))
+    alexs.sees(mut rig, "Steve back", "-", "in the End")
+    _ = asks(mut rig, "ranks read Steve -", "back")
+    rig.events.clear()
+    rig.console("kill Steve")
+    rig.tick()
+    assert(rig.events.contains("player_combat_kill"), "Steve didn't die")
+    rig.send(again, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(again)
+    alexs.sees(mut rig, "Steve back", " back", "respawned in the overworld")
+    assert(rig.events.contains("respawn"), "Steve didn't respawn")
+    alexs.hears(mut rig, "Steve back")
 }
 
 fn wasm_built(dir: String) -> bool {
@@ -383,17 +401,24 @@ fn unrecorded(dir: String) {
     alexs.sees(mut rig, "-", "-", "cleared by the new version")
 
     // What a disabled plugin set goes, with what the call that failed asked for, and another's stays.
+    var steves = Shown.start(mut rig, steve, alex, "Alex")
     _ = asks(mut rig, "flair prefix Steve [F]_", "done.")
     _ = asks(mut rig, "ranks suffix Steve _r", "done.")
+    _ = asks(mut rig, "ranks prefix Alex [R]_", "done.")
+    _ = asks(mut rig, "flair suffix Alex _f", "done.")
     alexs.sees(mut rig, "[F] Steve r", "[F]  r", "before the crash")
+    steves.sees(mut rig, "[R] Alex f", "[R]  f", "before the crash")
     _ = answer(mut rig, "ranks crash Steve _broken")
     assert(not plugin_on(rig.server, "ranks"), "ranks still runs")
     alexs.sees(mut rig, "[F] Steve", "[F] ", "ranks disabled")
+    steves.sees(mut rig, "Alex f", " f", "ranks disabled")
+    steves.hears(mut rig, "Alex f")
     _ = asks(mut rig, "flair prefix Steve -", "done.")
     _ = asks(mut rig, "flair suffix Steve _f", "done.")
     alexs.sees(mut rig, "Steve f", " f", "before the other crash")
     _ = answer(mut rig, "flair crash Steve _broken")
     alexs.sees(mut rig, "-", "-", "both disabled")
+    steves.sees(mut rig, "-", "-", "both disabled")
     alexs.hears(mut rig, "Steve")
     stopped(mut rig)
 }
