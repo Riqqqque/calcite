@@ -93,6 +93,8 @@ Calcite adds missing defaults while preserving the existing settings. Save each 
 | `heap_mib` | `384` | Java heap, from 192 to 2048 MiB. Native buffers cost extra. |
 | `download_geyser` | `true` | Fetch the pinned JAR once if missing. A mismatched file blocks startup. |
 
+Bedrock and LAN listings keep your title and subtitle and show the online count and limit from Calcite's Java server list. Bridge refreshes them locally every five seconds and keeps the last valid reply if a refresh fails. With Java status disabled in Xbox mode, Bridge uses `max-players` from `server.properties` at startup and counts Bedrock connections only.
+
 In `plugins/bedrock_identity/config.toml`, `ui_plugins` and `session_plugins` start empty. To enable the examples, use `ui_plugins = "bedrock_menu"` or `session_plugins = "bedclient"`. Both take comma-separated IDs without spaces. Check [service permissions](docs/plugin-api.md) before granting access.
 
 ## Custom heads and player settings

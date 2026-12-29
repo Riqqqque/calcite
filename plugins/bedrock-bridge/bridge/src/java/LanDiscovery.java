@@ -45,7 +45,7 @@ final class LanDiscovery implements AutoCloseable {
 
     /** The caller must explicitly enable discovery for private LAN access. */
     static LanDiscovery start(GeyserImpl core, String privateBind, int mediaPort,
-                              String title, String subtitle) throws Exception {
+                              String title, String subtitle, PlayerCounts counts) throws Exception {
         var config = core.config();
         var listener = config.bedrock();
         var network = config.advanced().bedrock();
@@ -66,7 +66,7 @@ final class LanDiscovery implements AutoCloseable {
             throw new IllegalArgumentException("Invalid LAN title or subtitle");
         }
         var lan = Subnet.forInterface(privateBind);
-        var discovery = new LanDiscovery(core, lan, title, subtitle);
+        var discovery = new LanDiscovery(core, lan, title, subtitle, counts);
         try {
             discovery.bind(lan.host(), mediaPort);
             return discovery;
@@ -96,13 +96,14 @@ final class LanDiscovery implements AutoCloseable {
                 .setOnlineAuth(true).setSelfSignedAuth(false).build();
     }
 
-    private LanDiscovery(GeyserImpl core, Subnet lan, String title, String subtitle) {
+    private LanDiscovery(GeyserImpl core, Subnet lan, String title, String subtitle, PlayerCounts counts) {
         signaling = new GuardedSignaling(lan);
-        int maximum = core.config().motd().maxPlayers();
         var pings = new Budget(16);
-        signaling.setMotdProvider((id, peer, info) ->
-                signaling.accepting && lan.allows(peer) && pings.take(System.nanoTime())
-                        ? advertisement(title, subtitle, core.onlineConnectionsCount(), maximum) : null);
+        signaling.setMotdProvider((id, peer, info) -> {
+            if (!signaling.accepting || !lan.allows(peer) || !pings.take(System.nanoTime())) return null;
+            var snapshot = counts.current(core.onlineConnectionsCount());
+            return advertisement(title, subtitle, snapshot.online(), snapshot.maximum());
+        });
         initializer = new NetherNetChannelInitialiser(core) {
             @Override protected void preInitChannel(Channel channel) {
                 channel.pipeline().addLast("lan-peer", new PeerGate(lan, () -> signaling.accepting));

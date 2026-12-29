@@ -66,6 +66,7 @@ public final class Bootstrap implements GeyserBootstrap {
     private final int bedrockPort;
     private final String bind;
     private final PlayerAccess access;
+    private final PlayerCounts playerCounts;
     private Path loginFolder;
     private LanDiscovery discovery;
     private LearnedHeads learnedHeads;
@@ -82,6 +83,7 @@ public final class Bootstrap implements GeyserBootstrap {
     private Bootstrap(int javaPort, int bedrockPort, PlayerAccess access) {
         this.access = access;
         this.javaPort = javaPort;
+        this.playerCounts = PlayerCounts.load(javaPort);
         this.bedrockPort = bedrockPort;
         this.bind = access.bind;
     }
@@ -283,12 +285,14 @@ public final class Bootstrap implements GeyserBootstrap {
             throw new IllegalStateException("Bedrock signaling unavailable");
         }
 
+        startupHint = "[Bedrock] Check Geyser preview 398 for Bedrock player counts.";
+        playerCounts.install(core);
         startupHint = "[Bedrock] Check the bridge and identity plugin versions before opening Bedrock logins.";
         cloud.fireRegisterPermissionsEvent();
         checkStartup();
         if (discoverLan && access.scope == PlayerAccess.Scope.LAN) {
             startupHint = "[Bedrock] Check the private LAN interface, UDP 7551 and lan_media_port.";
-            discovery = LanDiscovery.start(core, bind, lanMediaPort, primary, secondary);
+            discovery = LanDiscovery.start(core, bind, lanMediaPort, primary, secondary, playerCounts);
             System.err.println("[Bedrock] Experimental LAN discovery ready on UDP 7551.");
         }
         checkStartup();
@@ -321,6 +325,7 @@ public final class Bootstrap implements GeyserBootstrap {
 
     private void close() throws Exception {
         access.close();
+        playerCounts.close();
         if (identityInstalled) Identity.closeAdmissions();
         try {
             if (headObserver != null) {
@@ -385,6 +390,7 @@ public final class Bootstrap implements GeyserBootstrap {
         network.node("webrtc-proxy-protocol-relays").raw(List.of());
         root.node("motd", "primary-motd").raw(primary);
         root.node("motd", "secondary-motd").raw(secondary);
+        root.node("motd", "max-players").raw(playerCounts.current(0).maximum());
         root.node("motd", "passthrough-motd").raw(false);
         root.node("motd", "passthrough-player-counts").raw(false);
         root.node("saved-user-logins").raw(List.of());

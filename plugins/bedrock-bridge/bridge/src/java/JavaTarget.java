@@ -1,5 +1,6 @@
 package org.calcite.bedrock;
 
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.ByteArrayInputStream;
 import java.io.DataOutputStream;
@@ -16,7 +17,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Callable;
 
-/** A normal server_started event carries no port. Check the local server before starting online sign-in. */
+/** Local Java status and the separate secure-profile check for Java sign-in. */
 final class JavaTarget {
     private static final int MAX_STATUS = 131072;
 
@@ -37,6 +38,10 @@ final class JavaTarget {
         return settings;
     }
 
+    static Properties listingSettings(Path directory) throws IOException {
+        return selected(directory.resolve("server.properties"), Set.of("max-players", "enable-status"));
+    }
+
     static void checkSettings(Path directory, int port) throws IOException {
         var host = selected(directory.resolve("calcite.properties"), Set.of("velocity-forwarding", "local-identity-provider"));
         var game = selected(directory.resolve("server.properties"),
@@ -52,7 +57,7 @@ final class JavaTarget {
 
     static void verify(int port, Runnable checkStartup) throws Exception {
         checkSettings(Path.of("").toAbsolutePath().normalize(), port);
-        awaitSecureStatus(() -> probe(port), checkStartup, 100);
+        awaitSecureStatus(() -> secure(probe(port)), checkStartup, 100);
     }
 
     // Calcite fetches the profile keys asynchronously. A valid response can
@@ -71,7 +76,7 @@ final class JavaTarget {
         throw new IOException("Calcite has not advertised secure chat");
     }
 
-    private static boolean probe(int port) throws IOException {
+    static JsonObject probe(int port) throws IOException {
         // A protocol 779 status request contains no player identity or credentials.
         // Calcite only advertises secure chat when online mode and its key set are active.
         try (Socket socket = new Socket()) {
@@ -89,7 +94,7 @@ final class JavaTarget {
             out.writeByte(1);
             out.writeByte(0);
             out.flush();
-            return checkResponse(socket.getInputStream());
+            return readStatus(socket.getInputStream());
         }
     }
 
@@ -105,6 +110,17 @@ final class JavaTarget {
     }
 
     static boolean checkResponse(InputStream in) throws IOException {
+        return secure(readStatus(in));
+    }
+
+    private static boolean secure(JsonObject status) throws IOException {
+        var flag = status.get("enforcesSecureChat");
+        if (flag == null) return false;
+        if (flag.isJsonPrimitive() && flag.getAsJsonPrimitive().isBoolean()) return flag.getAsBoolean();
+        throw new IOException("Expected secure chat flag");
+    }
+
+    static JsonObject readStatus(InputStream in) throws IOException {
         int size = length(in);
         byte[] bytes = in.readNBytes(size);
         if (bytes.length != size) throw new EOFException();
@@ -112,15 +128,11 @@ final class JavaTarget {
         if (packet.read() != 0 || length(packet) != packet.available()) throw new IOException("Invalid status packet");
         try {
             var status = JsonParser.parseString(new String(packet.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
-            var flag = status.getAsJsonPrimitive("enforcesSecureChat");
             var protocol = status.getAsJsonObject("version").getAsJsonPrimitive("protocol");
-            if (protocol.isNumber() && "779".equals(protocol.getAsString())) {
-                if (flag == null) return false;
-                if (flag.isBoolean()) return flag.getAsBoolean();
-            }
+            if (protocol.isNumber() && "779".equals(protocol.getAsString())) return status;
         } catch (RuntimeException ignored) {
             // Do not print user-supplied MOTD or sample data.
         }
-        throw new IOException("Expected protocol 779 and secure chat");
+        throw new IOException("Expected protocol 779");
     }
 }

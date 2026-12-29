@@ -26,6 +26,7 @@ JARS = {
                                       "org/calcite/bedrock/WhitelistLookup"),
     "bedrock/bridge.jar": ("org/calcite/bedrock/Bootstrap", "org/calcite/bedrock/BedrockInbox",
                                    "org/calcite/bedrock/PlayerAccess", "org/calcite/bedrock/JavaTarget",
+                                   "org/calcite/bedrock/PlayerCounts",
                                    "org/calcite/bedrock/BridgeMenu", "org/calcite/bedrock/HeadCache",
                                    "org/calcite/bedrock/HeadCatalog", "org/calcite/bedrock/LanDiscovery",
                                    "org/calcite/bedrock/HeadObserver", "org/calcite/bedrock/LearnedHeads",

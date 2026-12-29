@@ -164,6 +164,44 @@ public final class BridgeTest {
         return new ByteArrayInputStream(frame);
     }
 
+    private static void playerCounts(Path dir) throws Exception {
+        Path properties = dir.resolve("server.properties");
+        Files.writeString(properties, "max-players=7\nenable-status=false\nmotd=Private\n");
+        var settings = JavaTarget.listingSettings(dir);
+        check(settings.size() == 2 && !settings.containsKey("motd"), "only read listing settings");
+        var listing = new PlayerCounts(25565, settings);
+        var original = LanDiscovery.advertisement("Custom", "Survival", 2, 100);
+        var corrected = listing.apply(original);
+        check(corrected.playerCount() == 2 && corrected.maxPlayerCount() == 7 &&
+                        corrected.serverName().equals(original.serverName()) &&
+                        corrected.levelName().equals(original.levelName()) && corrected.onlineAuth() &&
+                        !corrected.selfSignedAuth() && corrected.nonce().equals(original.nonce()),
+                "configured limit with status disabled, preserving Bedrock metadata");
+        check(listing.apply(null) == null, "keep a suppressed reply suppressed");
+        for (String value : List.of("", "invalid", "2147483648")) {
+            Files.writeString(properties, "max-players=" + value);
+            check(new PlayerCounts(25565, JavaTarget.listingSettings(dir)).current(0).maximum() == 20,
+                    "Calcite default for an invalid limit");
+        }
+        var live = new PlayerCounts(25565, new java.util.Properties());
+        check(live.current(0).maximum() == 20, "missing limit");
+        String prefix = "{\"version\":{\"protocol\":779},\"players\":";
+        for (int[] pair : List.of(new int[]{0, 7}, new int[]{7, 7}, new int[]{8, 7},
+                new int[]{0, 0}, new int[]{15, 256})) {
+            int online = pair[0], max = pair[1];
+            live.update(JavaTarget.readStatus(status(prefix + "{\"online\":" + online + ",\"max\":" + max + "}}")));
+            var result = live.apply(original);
+            check(result.playerCount() == online && result.maxPlayerCount() == max, "exact Java counts");
+            check(live.current(0).equals(new PlayerCounts.Counts(online, max)), "LAN uses the same snapshot");
+        }
+        for (String bad : List.of("null", "{}", "{\"max\":3}", "{\"online\":-1,\"max\":4}",
+                "{\"online\":3,\"max\":-1}", "{\"online\":1,\"max\":1.5}", "{\"online\":0,\"max\":2147483648}",
+                "{\"online\":1,\"max\":\"7\"}")) {
+            live.update(JavaTarget.readStatus(status(prefix + bad + "}")));
+            check(live.current(0).equals(new PlayerCounts.Counts(15, 256)), "keep last complete counts");
+        }
+    }
+
     private static void javaMode(Path dir) throws Exception {
         Path host = dir.resolve("calcite.properties"), game = dir.resolve("server.properties");
         Files.writeString(host, "velocity-forwarding=false\n");
@@ -233,6 +271,7 @@ public final class BridgeTest {
         try {
             addresses(dir);
             heads(dir);
+            playerCounts(dir);
             javaMode(dir);
         } finally {
             try (var files = Files.list(dir)) {
