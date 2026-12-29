@@ -8,7 +8,9 @@
 
 Use **Java 26.4.1** (protocol 779), a build with [#1255](https://github.com/ellipog/calcite/pull/1255), and a 64-bit HotSpot JDK 21 on Windows x64 or Linux x64. Set `JAVA_HOME` for the server. Stop Calcite and back up the world, settings and plugins. Replace older bundles and loose plugin copies. Leave the new files packed in `plugins/`. These native plugins run with the server's privileges.
 
-For Xbox sign-in, install **bedrock.calcite** and **bedrock_identity.calcite** together at version 0.3.1. Merge the following settings into `calcite.properties`, keeping the other plugin IDs you trust.
+Bridge 0.3.2 shows Calcite's online count and player limit in the Bedrock server list, even when the server is full. It refreshes every five seconds. With Java status disabled, it uses the configured limit at startup and counts Bedrock connections.
+
+For Xbox sign-in, install **bedrock.calcite** 0.3.2 and keep **bedrock_identity.calcite** 0.3.1. Merge the following settings into `calcite.properties`, keeping the other plugin IDs you trust.
 
 ```properties
 trusted-plugins=bedrock,bedrock_identity

@@ -1,4 +1,4 @@
-"""Build the platform adapters, then assemble the two Calcite Store packages."""
+"""Build Bedrock Bridge for the Calcite Store against the published Identity package."""
 import argparse
 import os
 from pathlib import Path
@@ -49,6 +49,21 @@ def runtime_loader(args, env, target, native, jars):
     return header
 
 
+def neutral_paths(image, compiler, work):
+    """Keep compiler source locations useful without shipping local directory names."""
+    data = image.read_bytes()
+    for directory in (compiler.resolve().parent.parent, work.resolve()):
+        for name in {str(directory), directory.as_posix()}:
+            prefix = name.encode()
+            require(len(prefix) >= 6, "Choose a dedicated build directory")
+            data = data.replace(prefix, b"build".ljust(len(prefix), b"/"))
+    for directory in (Path.home(), HERE, work.resolve()):
+        for name in {str(directory), directory.as_posix()}:
+            require(name.lower().encode() not in data.lower(), "Local directory remains in Bridge")
+    require(len(data) == image.stat().st_size, "Unexpected change to binary layout")
+    image.write_bytes(data)
+
+
 def stage(args):
     """No host binary, downloaded dependency or user data goes in the upload."""
     require((pair.WINDOWS or sys.platform == "linux") and pair.ARCH in ("amd64", "x86_64"),
@@ -68,9 +83,18 @@ def stage(args):
     for name in JARS:
         (jars / name).mkdir(parents=True)
     pair.build_java(args, jars, env)
-    identity = pair.build_native(args, "bedrock_identity", headers, env)
+    # Pin the exact Store binaries. A local rebuild can have a different native hash
+    # and would prevent existing Xbox installations from starting after this update.
+    pair.plain(args.identity)
+    require(pair.digest(args.identity) == "f16fcd4f6b7146116badf79ccc32459937ada73a3a64640d9085483004756d6f",
+            "Use the published Bedrock Identity 0.3.1 archive")
+    identity = args.work / ("bedrock_identity" + TARGETS[target])
+    with zipfile.ZipFile(args.identity) as archive:
+        identity.write_bytes(archive.read("native/" + target + TARGETS[target]))
+        (jars / "bedrock_identity/identity.jar").write_bytes(archive.read(f"src/runtime/{target}/identity.jar"))
     loader = runtime_loader(args, env, target, identity, jars)
     bridge = pair.build_native(args, "bedrock", [*headers, loader], env)
+    neutral_paths(bridge, args.calx, args.work)
     args.output.mkdir(mode=0o700)
     for path in (identity, bridge, *(jars / k / v for k, v in JARS.items())):
         shutil.copyfile(path, args.output / path.name)
@@ -109,7 +133,7 @@ def package_files(plugin, targets):
     listing = STORE / plugin
     manifest = text_file(sidecar) + "\n" + text_file(listing / "listing.toml")
     fields = tomllib.loads(manifest)
-    require(fields["id"] == plugin and fields["version"] == "0.3.1"
+    require(fields["id"] == plugin and fields["version"] == "0.3.2"
             and fields["directory"]["description_file"] == "assets/description.md"
             and len(manifest.encode()) <= 16384, "Unexpected directory manifest")
     files = {"plugin.toml": manifest.encode(), "assets/description.md": text_file(listing / "description.md").encode(),
@@ -143,34 +167,33 @@ def pack(args):
         require(pair.plain(sums) < 1024 and sums.read_bytes() == verify_target(folder, target),
                 "Use a verified staging directory")
     args.output.mkdir(mode=0o700)
-    receipts = []
-    for plugin in pair.MANIFESTS:
-        files = package_files(plugin, targets)
-        root = args.output / plugin
-        for name, contents in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as stream:
-                stream.write(contents)
-        pair.run([args.calcite, "--pack-plugin", plugin], args.output, dict(os.environ))
-        output = root.with_suffix(".calcite")
-        require(pair.plain(output) < 128 << 20, "Bundle too large")
-        with zipfile.ZipFile(output) as archive:
-            require(sorted(archive.namelist()) == sorted(files), "Unexpected package contents")
-            for entry in archive.infolist():
-                require(entry.file_size == len(files[entry.filename])
-                        and archive.read(entry) == files[entry.filename], "Archive bytes do not match staging")
-        receipts.append(f"{pair.digest(output)}  {output.name}\n")
-    (args.output / "SHA256SUMS").write_bytes("".join(receipts).encode("ascii"))
-    print("".join(receipts), end="")
+    plugin = "bedrock"
+    files = package_files(plugin, targets)
+    root = args.output / plugin
+    for name, contents in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(contents)
+    pair.run([args.calcite, "--pack-plugin", plugin], args.output, dict(os.environ))
+    output = root.with_suffix(".calcite")
+    require(pair.plain(output) < 128 << 20, "Bundle too large")
+    with zipfile.ZipFile(output) as archive:
+        require(sorted(archive.namelist()) == sorted(files), "Unexpected package contents")
+        for entry in archive.infolist():
+            require(entry.file_size == len(files[entry.filename])
+                    and archive.read(entry) == files[entry.filename], "Archive bytes do not match staging")
+    receipt = f"{pair.digest(output)}  {output.name}\n"
+    (args.output / "SHA256SUMS").write_bytes(receipt.encode("ascii"))
+    print(receipt, end="")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    build = commands.add_parser("stage", help="Build both adapters for this operating system")
-    combine = commands.add_parser("pack", help="Combine verified targets into two native bundles")
-    for key in ("calx", "sdk", "jdk", "geyser", "work", "output"):
+    build = commands.add_parser("stage", help="Stage Bridge with the published Identity binaries")
+    combine = commands.add_parser("pack", help="Combine verified targets into one Bridge archive")
+    for key in ("calx", "sdk", "jdk", "geyser", "identity", "work", "output"):
         build.add_argument("--" + key, type=Path, required=True)
     for key in ("calcite", "windows", "linux", "output"):
         combine.add_argument("--" + key, type=Path, required=True)

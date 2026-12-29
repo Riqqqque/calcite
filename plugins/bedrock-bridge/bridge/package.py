@@ -19,7 +19,7 @@ GEYSER = "98f598a626cdcee4546077f2fb760676fa109750ec58e87c77c10212e70347c0"
 SDK = "30db511e70d3e812ce6702eba01baa098ff41595e40a2895a365242ccd8fe751"
 MANIFESTS = {
     "bedrock_identity": "6f1745cd96bbbf7002055bcd36923991c2967249e76e9027fbc64c0c15e0b1f2",
-    "bedrock": "f93d833709e8fd061c55d6cd7d37157209619adc9e8026008f37e2ccbb593617",
+    "bedrock": "348e13171404202d6abb27825488eddb274b908099595e84416cc0a1029deec2",
 }
 JARS = {
     "bedrock_identity/identity.jar": ("org/calcite/bedrock/Identity", "org/calcite/bedrock/BedrockForms",
